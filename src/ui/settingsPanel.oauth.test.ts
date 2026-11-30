@@ -28,6 +28,7 @@ const fixture = vi.hoisted(() => ({
   confirm: vi.fn(async (): Promise<string | undefined> => undefined),
   limits: vi.fn(async (_id: string, _signal?: AbortSignal) => ({ limits: [{ label: "Session", remaining: 75, limit: 100 }], resetCredits: 1 })),
   resetQuota: vi.fn(async (_id: string, _signal?: AbortSignal) => ({ ok: true })),
+  disconnect: vi.fn(async (_id: string) => {}),
 }));
 
 vi.mock("vscode", () => ({
@@ -41,7 +42,8 @@ vi.mock("vscode", () => ({
 }));
 vi.mock("../agent/oauth", () => ({
   login: fixture.login, openLoginInBrowser: fixture.reopen, completeManual: fixture.manual, cancelLogin: fixture.cancel,
-  setBalanceStrategy: fixture.setBalance,
+  setBalanceStrategy: fixture.setBalance, disconnect: fixture.disconnect,
+  OAUTH_LABEL: { codex: "ChatGPT" },
   getStatus: () => fixture.status,
   getAccountLimits: fixture.limits, consumeCodexResetCredit: fixture.resetQuota,
   onOAuthStatus: (callback: typeof fixture.onStatus) => { fixture.onStatus = callback; return { dispose() {} }; },
@@ -236,6 +238,39 @@ describe("settings host OAuth message handling", () => {
   });
 });
 
+
+describe("OAuth account removal", () => {
+  function panelWithAccount() {
+    SettingsPanel.currentPanel?.dispose();
+    fixture.status = { accounts: [{ id: "acct-1", kind: "codex", email: "lam@example.org" }], errors: {}, balanceStrategy: "first" };
+    const notifyChanged = vi.fn();
+    SettingsPanel.createOrShow({ extensionUri: "extension" } as any, {} as any, { get: () => ({ providers: [] }), notifyChanged } as any);
+    return { notifyChanged };
+  }
+
+  it.each([true, false])("removes the account only after native confirmation (confirm=%s)", async confirm => {
+    const { notifyChanged } = panelWithAccount();
+    fixture.confirm.mockResolvedValueOnce(confirm ? "Remove Account" : undefined);
+    await fixture.receive!({ type: "oauthDisconnect", id: "acct-1" });
+    expect(fixture.confirm).toHaveBeenCalledWith("Are you sure you want to remove the account lam@example.org?",
+      expect.objectContaining({ modal: true }), "Remove Account");
+    expect(fixture.disconnect).toHaveBeenCalledTimes(confirm ? 1 : 0);
+    expect(notifyChanged).toHaveBeenCalledTimes(confirm ? 1 : 0);
+  });
+
+  it("ignores unknown accounts and duplicate clicks while the dialog is open", async () => {
+    panelWithAccount();
+    await fixture.receive!({ type: "oauthDisconnect", id: "missing" });
+    expect(fixture.confirm).not.toHaveBeenCalled();
+    let answer!: (value: string) => void;
+    fixture.confirm.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    const first = fixture.receive!({ type: "oauthDisconnect", id: "acct-1" });
+    await fixture.receive!({ type: "oauthDisconnect", id: "acct-1" });
+    expect(fixture.confirm).toHaveBeenCalledOnce();
+    answer("Remove Account"); await first;
+    expect(fixture.disconnect).toHaveBeenCalledOnce();
+  });
+});
 
 describe("Usage & Quota host actions", () => {
   it("waits for pending usage writes before refreshing and acknowledges the clicked request", async () => {

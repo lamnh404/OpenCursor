@@ -267,7 +267,7 @@ export function OAuthAccountCard({ account, defaultOpen, refreshToken = 0, group
               <Icon name="reset" size={14} />
             </button>
           )}
-          <button className="icon-btn" onClick={() => vscode.postMessage({ type: "oauthDisconnect", id: account.id })} title="Sign out">
+          <button className="icon-btn" onClick={() => vscode.postMessage({ type: "oauthDisconnect", id: account.id })} title="Remove account" aria-label={`Remove ${account.email || account.accountId || "account"}`}>
             <Icon name="trash" size={14} />
           </button>
           <Toggle label={`Enable ${OAUTH_LABEL[account.kind]} ${account.email || account.accountId || "account"}`} checked={enabled} onChange={(v) => vscode.postMessage({ type: "oauthSetEnabled", id: account.id, enabled: v })} />

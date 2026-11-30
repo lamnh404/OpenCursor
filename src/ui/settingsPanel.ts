@@ -59,6 +59,7 @@ export class SettingsPanel {
   private readonly _panel: vscode.WebviewPanel;
   private _disposables: vscode.Disposable[] = [];
   private _resettingUsage = false;
+  private readonly _disconnecting = new Set<string>();
   private readonly _resettingQuota = new Set<string>();
   private readonly _quotaReads = new Map<string, Promise<oauth.OAuthUsage>>();
   private readonly _lifetime = new AbortController();
@@ -604,8 +605,7 @@ export class SettingsPanel {
             break;
           }
           case "oauthDisconnect":
-            await oauth.disconnect(message.id);
-            this.featureStore.notifyChanged();
+            await this._confirmDisconnect(message.id);
             break;
           case "oauthSetEnabled":
             await oauth.setAccountEnabled(message.id, message.enabled);
@@ -693,6 +693,24 @@ export class SettingsPanel {
     this._panel.webview.postMessage({ type: "usageActionResult", requestId, action, status,
       ...(error ? { error: String((error as Error)?.message || error) } : {}),
     });
+  }
+
+  private async _confirmDisconnect(id: unknown) {
+    if (typeof id !== "string" || this._disconnecting.has(id)) return;
+    const account = oauth.getStatus().accounts.find(a => a.id === id);
+    if (!account) return;
+    const name = account.email || account.accountId || `Account ${account.id.slice(-6)}`;
+    this._disconnecting.add(id);
+    try {
+      const choice = await vscode.window.showWarningMessage(`Are you sure you want to remove the account ${name}?`, {
+        modal: true, detail: `${oauth.OAUTH_LABEL[account.kind] ?? account.kind} · ${name}\n\nThis signs the account out and removes its saved credentials. You will need to sign in again to use it.`,
+      }, "Remove Account");
+      if (choice !== "Remove Account" || this._lifetime.signal.aborted) return;
+      await oauth.disconnect(id);
+      this.featureStore.notifyChanged();
+    } finally {
+      this._disconnecting.delete(id);
+    }
   }
 
   private async _resetUsage(requestId: unknown) {
