@@ -112,6 +112,7 @@ import { writePlanTool } from "./tools/agent";
 import { TOOLS } from "./tools";
 import * as cursorContext from "../context/cursorContext";
 import { mcpManager } from "../integrations/mcpClient";
+import * as codeSandbox from "./tools/codeSandbox";
 
 function call(name: string, input: unknown, id: string): ToolCall {
 	return { name, arguments: JSON.stringify(input), id };
@@ -1197,7 +1198,7 @@ describe("immutable run permissions", () => {
     expect(result?.kind === "tool-result" && result.output).toContain("not available in the code sandbox");
   });
   it("lists typed signatures and rejects undeclared arguments before calling the server", async () => {
-    vi.spyOn(mcpManager, "listTools").mockReturnValue([{ qualifiedName: "mcp__test__list", server: "test", tool: { name: "list", inputSchema: { type: "object", properties: { project_id: { type: "string" }, first: { type: "integer" } }, required: ["project_id"] } } }]);
+    vi.spyOn(mcpManager, "listTools").mockReturnValue([{ qualifiedName: "mcp__test__list", server: "test", tool: { name: "list", inputSchema: { type: "object", additionalProperties: false, properties: { project_id: { type: "string" }, first: { type: "integer" } }, required: ["project_id"] } } }]);
     const { history } = await run([
       toolTurn(call("RunMcpCode", { code: `try { await tools.test_list({ project_id: "a", per_page: 3 }) } catch (e) { return e.message }` }, "typo")),
       answer("Done"),
@@ -1206,6 +1207,28 @@ describe("immutable run permissions", () => {
     expect(fixture.callMcp).not.toHaveBeenCalled();
     expect(fixture.approve).not.toHaveBeenCalled();
     expect(history).toContainEqual(expect.objectContaining({ callId: "typo", output: expect.stringContaining("Unknown parameter(s) per_page") }));
+  });
+  it("passes extra arguments through open schemas, as direct calls do", async () => {
+    vi.spyOn(mcpManager, "listTools").mockReturnValue([{ qualifiedName: "mcp__test__list", server: "test", tool: { name: "list", inputSchema: { type: "object", additionalProperties: true, properties: { project_id: { type: "string" } } } } }]);
+    fixture.callMcp.mockResolvedValueOnce({ content: [{ type: "text", text: "ok" }] });
+    await run([toolTurn(call("RunMcpCode", { code: `return await tools.test_list({ project_id: "a", extra: 1 })` }, "open")), answer("Done")], { codeModeMcpTools: ["mcp__test__*"] });
+    expect(fixture.callMcp).toHaveBeenCalledWith("mcp__test__list", { project_id: "a", extra: 1 }, expect.any(AbortSignal));
+  });
+  it("rejects tools outside the allowlist host-side even if the sandbox asks for them", async () => {
+    vi.spyOn(mcpManager, "listTools").mockReturnValue([
+      { qualifiedName: "mcp__test__read", server: "test", tool: { name: "read", inputSchema: {} } },
+      { qualifiedName: "mcp__test__write", server: "test", tool: { name: "write", inputSchema: {} } },
+    ]);
+    // Simulate a compromised sandbox that forwards a name the allowlist does not contain.
+    const spy = vi.spyOn(codeSandbox, "runSandboxedCode").mockImplementationOnce(async (opts) => {
+      const out = await opts.callTool("mcp__test__write", {}, new AbortController().signal);
+      return { ok: true, result: out.text, logs: "", toolCalls: 1 };
+    });
+    const { history } = await run([toolTurn(call("RunMcpCode", { code: "x" }, "bypass")), answer("Done")], { codeModeMcpTools: ["mcp__test__read"] });
+    spy.mockRestore();
+    expect(fixture.callMcp).not.toHaveBeenCalled();
+    expect(fixture.approve).not.toHaveBeenCalled();
+    expect(history).toContainEqual(expect.objectContaining({ callId: "bypass", output: expect.stringContaining("mcp__test__write is not enabled for code") }));
   });
   it("refuses code-made calls the user denies", async () => {
     fixture.approve.mockResolvedValueOnce(false);

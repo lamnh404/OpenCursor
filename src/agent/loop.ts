@@ -61,7 +61,7 @@ import { planRelativePath } from "../shared/planPath";
 import { resolveToolName, validateToolInput } from "./toolValidation";
 import { allowedCodeTools } from "./tools/codeToolAllowlist";
 import { toolSignature, unknownArguments } from "./tools/codeToolSignatures";
-import { DEFAULT_SANDBOX_LIMITS, formatSandboxResult, runSandboxedCode, toolAlias } from "./tools/codeSandbox";
+import { DEFAULT_SANDBOX_LIMITS, formatSandboxResult, runSandboxedCode, toolAlias, toolAliases } from "./tools/codeSandbox";
 import { VerificationLedger } from "./verification";
 import type { Collaborator } from "./collaborationState";
 import { withExecutionProfile, configuredExecutionProfile, assertExecutionPath, currentExecutionProfile } from "./execution";
@@ -1018,6 +1018,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	};
 	/** Connected MCP tools the user enabled for RunMcpCode (deferred schemas included). */
 	const codeToolNames = () => allowedCodeTools(opts.codeModeMcpTools, mcpSchemas.map(s => s.function.name));
+	/** Same alias assignment as the sandbox, so the catalog and errors name the real functions. */
+	const codeToolAliases = () => toolAliases(codeToolNames());
 	/**
 	 * Typed signatures of the sandbox functions, bounded so a large allowlist
 	 * cannot dominate every request; beyond the budget only names are listed.
@@ -1027,10 +1029,12 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		const lines: string[] = [];
 		const overflow: string[] = [];
 		let size = 0;
+		const aliases = codeToolAliases();
 		for (const name of codeToolNames()) {
 			const schema = mcpSchemas.find(s => s.function.name === name);
-			const line = `tools.${toolSignature(toolAlias(name), schema?.function.parameters)}`;
-			if (size + line.length > BUDGET) { overflow.push(`tools.${toolAlias(name)}`); continue; }
+			const alias = aliases.get(name) ?? toolAlias(name);
+			const line = `tools.${toolSignature(alias, schema?.function.parameters)}`;
+			if (size + line.length > BUDGET) { overflow.push(`tools.${alias}`); continue; }
 			lines.push(line);
 			size += line.length + 1;
 		}
@@ -1041,18 +1045,19 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	 * allowlist, schema validation, permission hook, approval, beforeMcp hook,
 	 * per-call timeout. Never throws; failures are returned as tool errors.
 	 */
-	const guardedMcpCall = async (mcpName: string, mcpInput: unknown, parentCallId: string, callSignal: AbortSignal): Promise<{ text: string; isError: boolean }> => {
+	const guardedMcpCall = async (mcpName: string, mcpInput: unknown, parentCallId: string, callSignal: AbortSignal): Promise<{ text: string; isError: boolean; note?: string }> => {
 		const fail = (text: string) => ({ text, isError: true });
 		if (!canExecuteMcp(mode)) return fail(`MCP tools not allowed in ${mode} mode`);
 		if (!codeToolNames().includes(mcpName)) return fail(`${mcpName} is not enabled for code`);
 		const schema = mcpSchemas.find(s => s.function.name === mcpName);
-		if (!schema) return fail(`${mcpName} is unavailable in the current tool registry`);
+		if (!schema) return fail(`${mcpName} is unavailable in the current tool registry. Do not retry guessed names; use Object.keys(tools) for the functions available in this run.`);
 		const args = mcpInput && typeof mcpInput === "object" && !Array.isArray(mcpInput) ? mcpInput : {};
-		const invalid = validateToolInput(schema, args);
-		if (invalid) return fail(`invalid arguments; nothing was executed. ${invalid}`);
-		// Servers often ignore unknown arguments silently (e.g. per_page vs first); a typo must not pass as a valid query.
+		const expected = () => `Expected: ${toolSignature(codeToolAliases().get(mcpName) ?? toolAlias(mcpName), schema.function.parameters)}`;
+		// Checked first only to name the parameter: schema validation rejects it too, less readably.
 		const unknown = unknownArguments(schema.function.parameters, args as Record<string, unknown>);
-		if (unknown.length) return fail(`invalid arguments; nothing was executed. Unknown parameter(s) ${unknown.join(", ")}. Expected: ${toolSignature(toolAlias(mcpName), schema.function.parameters)}`);
+		if (unknown.length) return fail(`invalid arguments; nothing was executed. Unknown parameter(s) ${unknown.join(", ")}. ${expected()}`);
+		const invalid = validateToolInput(schema, args);
+		if (invalid) return fail(`invalid arguments; nothing was executed. ${invalid}. ${expected()}`);
 		const preVeto = await onHook?.("preToolUse", { tool: mcpName, tool_input: JSON.stringify(args) }, mcpName, callSignal);
 		if (preVeto) return fail(`blocked by hook: ${preVeto}`);
 		if (approve) {
@@ -1070,7 +1075,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		callSignal.addEventListener("abort", onAbort, { once: true });
 		try {
 			const out = await withToolTimeout(mcpManager.callToolDetailed(mcpName, args, callAc.signal), toolTimeoutMs("CallMcpTool"), mcpName, onAbort, callAc.signal);
-			return { text: mcpResultForCode(out), isError: !!out.isError };
+			return { ...mcpResultForCode(out), isError: !!out.isError };
 		} catch (e) {
 			return fail(e instanceof Error ? e.message : String(e));
 		} finally {
@@ -1845,10 +1850,12 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						return;
 					}
 					const limitMs = parsed[i].timeoutMs ?? toolTimeoutMs("RunMcpCode");
+					// The sandbox stops itself before the outer budget; show the limit that actually applies.
+					const sandboxMs = Math.min(DEFAULT_SANDBOX_LIMITS.timeoutMs, limitMs > 5000 ? limitMs - 5000 : DEFAULT_SANDBOX_LIMITS.timeoutMs);
 					const toolAc = new AbortController();
 					const killTool = () => { try { toolAc.abort(); } catch { /* ignore */ } };
 					const releaseAbort = registerReleasable(registerSubagentAbort, call.id, killTool);
-					emit({ type: "tool-call-started", callId: call.id, name: resolvedName, input, timeoutMs: limitMs > 0 ? limitMs : undefined, startedAt: Date.now() });
+					emit({ type: "tool-call-started", callId: call.id, name: resolvedName, input, timeoutMs: sandboxMs, startedAt: Date.now() });
 					const onParentAbort = () => killTool();
 					if (signal.aborted) onParentAbort();
 					else signal.addEventListener("abort", onParentAbort, { once: true });
@@ -1858,7 +1865,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 							code: String(input.code ?? ""),
 							tools: allowed,
 							signal: toolAc.signal,
-							limits: { timeoutMs: Math.min(DEFAULT_SANDBOX_LIMITS.timeoutMs, limitMs > 5000 ? limitMs - 5000 : DEFAULT_SANDBOX_LIMITS.timeoutMs) },
+							limits: { timeoutMs: sandboxMs },
 							callTool: async (name, args, callSignal) => {
 								const started = Date.now();
 								const res = await guardedMcpCall(name, args, call.id, AbortSignal.any([callSignal, toolAc.signal]));

@@ -10,19 +10,25 @@
 import { describe, expect, it, vi } from "vitest";
 import { existsSync } from "fs";
 vi.mock("vscode", () => ({ workspace: {}, window: {}, Uri: {} }));
-import { formatSandboxResult, networkIsolation, runSandboxedCode, toolAlias, type SandboxToolCaller } from "./codeSandbox";
+import { formatSandboxResult, networkIsolation, runSandboxedCode, toolAlias, toolAliases, type SandboxToolCaller } from "./codeSandbox";
 import { allowedCodeTools } from "./codeToolAllowlist";
 import { toolSignature, unknownArguments } from "./codeToolSignatures";
 import { mcpResultForCode } from "../../integrations/mcpClient";
 
 describe("code mode results and signatures", () => {
-  it("returns only the structured result when present, so JSON.parse works", () => {
+  it("returns the structured result as parseable JSON and keeps differing text as a note", () => {
     const version = mcpResultForCode({ content: [{ type: "text", text: "19.5.3-ee" }], structuredContent: { version: "19.5.3-ee", revision: "04dbc712e7a" } });
-    expect(JSON.parse(version)).toEqual({ version: "19.5.3-ee", revision: "04dbc712e7a" });
+    expect(JSON.parse(version.text)).toEqual({ version: "19.5.3-ee", revision: "04dbc712e7a" });
+    expect(version.note).toBe("19.5.3-ee");
     const pipelines = mcpResultForCode({ content: [{ type: "text", text: "[]" }], structuredContent: { items: [], metadata: { page: 1 } } });
-    expect(JSON.parse(pipelines)).toEqual({ items: [], metadata: { page: 1 } });
-    expect(mcpResultForCode({ content: [{ type: "text", text: "plain text" }] })).toBe("plain text");
-    expect(mcpResultForCode({ isError: true, content: [{ type: "text", text: "404 Not Found" }], structuredContent: { x: 1 } })).toContain("404 Not Found");
+    expect(JSON.parse(pipelines.text)).toEqual({ items: [], metadata: { page: 1 } });
+    expect(pipelines.note).toBe("[]");
+    // A text block that only repeats the structured result is not repeated as a note.
+    expect(mcpResultForCode({ content: [{ type: "text", text: '{"b":2,"a":1}' }], structuredContent: { a: 1, b: 2 } })).toEqual({ text: '{"a":1,"b":2}' });
+    const warned = mcpResultForCode({ content: [{ type: "text", text: '{"a":1}' }, { type: "text", text: "Warning: results truncated at 100" }], structuredContent: { a: 1 } });
+    expect(warned).toEqual({ text: '{"a":1}', note: "Warning: results truncated at 100" });
+    expect(mcpResultForCode({ content: [{ type: "text", text: "plain text" }] })).toEqual({ text: "plain text" });
+    expect(mcpResultForCode({ isError: true, content: [{ type: "text", text: "404 Not Found" }], structuredContent: { x: 1 } }).text).toContain("404 Not Found");
   });
 
   it("renders parameter types from JSON Schema, marking optional ones", () => {
@@ -35,11 +41,24 @@ describe("code mode results and signatures", () => {
     expect(toolSignature("none", {})).toBe("none(args: object)");
   });
 
-  it("flags arguments a schema does not declare", () => {
-    const schema = { type: "object", properties: { project_id: { type: "string" }, first: { type: "integer" } } };
-    expect(unknownArguments(schema, { project_id: "x", per_page: 3 })).toEqual(["per_page"]);
-    expect(unknownArguments(schema, { first: 3 })).toEqual([]);
-    expect(unknownArguments({ type: "object" }, { anything: 1 })).toEqual([]);
+  it("flags arguments only for closed schemas, like direct calls accept extras on open ones", () => {
+    const props = { project_id: { type: "string" }, first: { type: "integer" } };
+    const closed = { type: "object", additionalProperties: false, properties: props };
+    expect(unknownArguments(closed, { project_id: "x", per_page: 3 })).toEqual(["per_page"]);
+    expect(unknownArguments(closed, { first: 3 })).toEqual([]);
+    for (const open of [
+      { type: "object", properties: props },
+      { type: "object", additionalProperties: true, properties: props },
+      { type: "object", additionalProperties: { type: "string" }, properties: props },
+      { type: "object", additionalProperties: false, properties: props, patternProperties: { "^x_": {} } },
+      { type: "object", additionalProperties: false, properties: props, allOf: [{ properties: { extra: {} } }] },
+      { type: "object" },
+    ]) expect(unknownArguments(open, { project_id: "x", per_page: 3 })).toEqual([]);
+  });
+
+  it("gives colliding names distinct function aliases", () => {
+    const aliases = toolAliases(["mcp__my-server__list.items", "mcp__my_server__list_items", "mcp__a__b"]);
+    expect([...aliases.values()]).toEqual(["my_server_list_items", "my_server_list_items_2", "a_b"]);
   });
 });
 
@@ -128,6 +147,20 @@ describe.runIf(isolated)("code sandbox (real process)", () => {
   it("caps tool calls per run", async () => {
     const result = await runSandboxedCode({ code: "let ok = 0; for (let i = 0; i < 5; i++) { try { await tools.gitlab_get_mcp_server_version({}); ok++ } catch {} } return ok", tools: TOOLS, callTool: fake, limits: { maxToolCalls: 3 } });
     expect(result.result).toBe("3");
+  });
+
+  it("shows tool notes in the console and returns non-JSON values readably", async () => {
+    const result = await run(`const v = await tools.gitlab_get_mcp_server_version({}); return { big: 10n, v: JSON.parse(v).version }`,
+      async () => ({ text: '{"version":"19.5.3-ee"}', isError: false, note: "Warning: cached result" }));
+    expect(result.ok).toBe(true);
+    expect(result.result).toContain("10n");
+    expect(result.result).toContain("19.5.3-ee");
+    expect(result.logs).toContain("[mcp__gitlab__get_mcp_server_version] Warning: cached result");
+  });
+
+  it("exposes every tool when aliases collide", async () => {
+    const result = await runSandboxedCode({ code: "return Object.keys(tools)", tools: ["mcp__my-server__list", "mcp__my_server__list"], callTool: fake });
+    expect(JSON.parse(result.result!)).toEqual(["my_server_list", "my_server_list_2"]);
   });
 
   it("cancels on abort", async () => {

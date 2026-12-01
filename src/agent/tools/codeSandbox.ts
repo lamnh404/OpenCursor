@@ -41,7 +41,8 @@ export interface SandboxResult {
   toolCalls: number;
 }
 
-export type SandboxToolCaller = (name: string, args: unknown, signal: AbortSignal) => Promise<{ text: string; isError: boolean }>;
+/** `note`: extra tool output the result value does not carry; shown in the console output. */
+export type SandboxToolCaller = (name: string, args: unknown, signal: AbortSignal) => Promise<{ text: string; isError: boolean; note?: string }>;
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const DENY_NETWORK = "(version 1)(allow default)(deny network*)";
@@ -83,6 +84,7 @@ process.on("message", (msg) => {
     const p = pending.get(msg.id);
     if (!p) return;
     pending.delete(msg.id);
+    if (typeof msg.note === "string" && msg.note) log("[" + p.name + "] " + msg.note);
     if (msg.isError) p.reject(new ToolError(p.name, msg.text)); else p.resolve(msg.text);
     return;
   }
@@ -94,7 +96,12 @@ process.on("message", (msg) => {
     try {
       const fn = new vm.Script("(async () => {\n" + msg.code + "\n})()", { filename: "mcp-code.js" }).runInContext(context);
       const value = await fn;
-      const result = value === undefined ? undefined : typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? String(value);
+      let result;
+      if (value !== undefined) {
+        // BigInt, cycles and similar values cannot be JSON; fall back to a readable form instead of failing the run.
+        try { result = typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? String(value); }
+        catch { result = util.inspect(value, { depth: 6, breakLength: 120 }); }
+      }
       send({ type: "done", ok: true, result, logs });
     } catch (e) {
       const where = e && e.stack ? String(e.stack).split("\n").filter(l => l.includes("mcp-code.js")).slice(0, 3).join("\n") : "";
@@ -109,6 +116,23 @@ send({ type: "ready" });
 export function toolAlias(qualifiedName: string): string {
   const alias = qualifiedName.replace(/^mcp__/, "").replace(/__/g, "_").replace(/[^A-Za-z0-9_$]/g, "_");
   return /^[0-9]/.test(alias) ? `_${alias}` : alias;
+}
+
+/**
+ * Unique aliases for a set of names, in order. Names that normalize to the
+ * same alias (e.g. `my-server` and `my_server`) get `_2`, `_3`… so none is shadowed.
+ */
+export function toolAliases(qualifiedNames: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  const used = new Set<string>();
+  for (const name of qualifiedNames) {
+    const base = toolAlias(name);
+    let alias = base;
+    for (let n = 2; used.has(alias); n++) alias = `${base}_${n}`;
+    used.add(alias);
+    out.set(name, alias);
+  }
+  return out;
 }
 
 const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max)}\n[truncated ${text.length - max} characters]` : text;
@@ -158,14 +182,15 @@ export async function runSandboxedCode(opts: {
     child.on("exit", (code, sig) => finish({ ok: false, logs: "", error: `sandbox exited before finishing (code ${code ?? "none"}${sig ? `, signal ${sig}` : ""})${stderr ? `: ${clip(stderr.trim(), 1000)}` : ""}` }));
     child.on("message", (msg: any) => {
       if (msg?.type === "ready") {
-        child.send({ type: "run", code: opts.code, tools: opts.tools.map(name => ({ name, alias: toolAlias(name) })) });
+        const aliases = toolAliases(opts.tools);
+        child.send({ type: "run", code: opts.code, tools: opts.tools.map(name => ({ name, alias: aliases.get(name) })) });
       } else if (msg?.type === "call") {
-        const reply = (text: string, isError: boolean) => { if (!settled && child.connected) child.send({ type: "result", id: msg.id, text, isError }); };
+        const reply = (text: string, isError: boolean, note?: string) => { if (!settled && child.connected) child.send({ type: "result", id: msg.id, text, isError, ...(note ? { note } : {}) }); };
         if (++toolCalls > limits.maxToolCalls) { reply(`limit: at most ${limits.maxToolCalls} tool calls per run`, true); return; }
         const name = String(msg.name ?? "");
         if (!opts.tools.includes(name)) { reply(`${name} is not available in the code sandbox`, true); return; }
         opts.callTool(name, msg.args ?? {}, callAbort.signal)
-          .then(out => reply(out.text, out.isError))
+          .then(out => reply(out.text, out.isError, out.note))
           .catch(error => reply(error instanceof Error ? error.message : String(error), true));
       } else if (msg?.type === "done") {
         finish(msg.ok ? { ok: true, result: msg.result, logs: String(msg.logs ?? "") } : { ok: false, error: String(msg.error ?? "error"), logs: String(msg.logs ?? "") });

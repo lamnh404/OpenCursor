@@ -28,38 +28,50 @@ export interface McpHost {
 }
 export interface McpResourceTemplate { uriTemplate: string; name: string; description?: string; mimeType?: string }
 
-/**
- * Result text for code (RunMcpCode): the structured result alone when present,
- * so `JSON.parse` always works; otherwise the text output. Errors keep their text.
- */
-export function mcpResultForCode(result: McpToolResult): string {
-  if (!result.isError && result.structuredContent !== undefined) return JSON.stringify(result.structuredContent);
-  return formatMcpToolResult(result).replace(/^error: /, "");
-}
-
 /** JSON with sorted object keys, so equal values compare equal regardless of key order. */
 function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 }
 
-/** Text compatibility keeps binary payloads out of token-sized JSON strings. */
-export function formatMcpToolResult(result: McpToolResult): string {
-  const blocks = result.content.map((content) => {
+/** Readable form of each content block; binary payloads become short placeholders. */
+function contentBlocks(result: McpToolResult): string[] {
+  return result.content.map((content) => {
     if (content.type === "text") return content.text;
     if (content.type === "image" || content.type === "audio") return `[${content.type} ${content.mimeType}; ${Math.floor(content.data.length * 3 / 4)} bytes]`;
     if (content.type === "resource") return "text" in content.resource ? content.resource.text : `[binary resource ${content.resource.uri}; ${content.resource.mimeType ?? "unknown MIME type"}]`;
     return JSON.stringify(content);
   });
-  // The MCP spec asks servers to also serialize structuredContent as text; append it only when no text block already carries it.
-  if (result.structuredContent !== undefined) {
-    const structured = canonicalJson(result.structuredContent);
-    const duplicated = result.content.some(content => {
-      if (content.type !== "text") return false;
-      try { return canonicalJson(JSON.parse(content.text)) === structured; } catch { return false; }
-    });
-    if (!duplicated) blocks.push(JSON.stringify(result.structuredContent));
-  }
+}
+
+/** Content blocks that are not just the structured result serialized again (MCP spec asks servers to send both). */
+function blocksBesidesStructured(result: McpToolResult): string[] {
+  const blocks = contentBlocks(result);
+  if (result.structuredContent === undefined) return blocks;
+  const structured = canonicalJson(result.structuredContent);
+  return blocks.filter((text, index) => {
+    if (result.content[index]?.type !== "text") return true;
+    try { return canonicalJson(JSON.parse(text)) !== structured; } catch { return true; }
+  });
+}
+
+/**
+ * Result for code (RunMcpCode). `text` is the structured result as JSON when
+ * present, so `JSON.parse` always works; otherwise the text output. Content
+ * the structured result does not repeat (warnings, truncation notices) is
+ * returned as `note` rather than dropped. Errors keep their text.
+ */
+export function mcpResultForCode(result: McpToolResult): { text: string; note?: string } {
+  if (result.isError || result.structuredContent === undefined) return { text: formatMcpToolResult(result).replace(/^error: /, "") };
+  const note = blocksBesidesStructured(result).filter(block => block.trim()).join("\n");
+  return { text: JSON.stringify(result.structuredContent), ...(note ? { note } : {}) };
+}
+
+/** Text compatibility keeps binary payloads out of token-sized JSON strings. */
+export function formatMcpToolResult(result: McpToolResult): string {
+  const blocks = contentBlocks(result);
+  // Append the structured result only when no text block already carries it.
+  if (result.structuredContent !== undefined && blocksBesidesStructured(result).length === blocks.length) blocks.push(JSON.stringify(result.structuredContent));
   return `${result.isError ? "error: " : ""}${blocks.join("\n")}`;
 }
 

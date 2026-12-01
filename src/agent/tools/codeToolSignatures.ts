@@ -45,9 +45,15 @@ export function toolSignature(alias: string, inputSchema: unknown): string {
   return `${alias}(args: ${objectType(schema, 1)})`;
 }
 
-/** Top-level argument names a schema does not declare (only when it declares any). */
+/**
+ * Top-level argument names a closed schema (`additionalProperties: false`)
+ * does not declare. Open or composed schemas accept extra keys, exactly as
+ * direct calls do, so they never report any.
+ */
 export function unknownArguments(inputSchema: unknown, args: Record<string, unknown>): string[] {
-  const props = (inputSchema as Schema | undefined)?.properties;
-  if (!props || typeof props !== "object" || !Object.keys(props).length) return [];
+  const schema = inputSchema as Schema | undefined;
+  const props = schema?.properties;
+  if (!props || typeof props !== "object" || schema?.additionalProperties !== false) return [];
+  if (schema.patternProperties || schema.allOf || schema.anyOf || schema.oneOf || schema.$ref) return [];
   return Object.keys(args).filter(key => !Object.hasOwn(props, key));
 }
