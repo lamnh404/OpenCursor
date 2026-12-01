@@ -43,7 +43,7 @@ import { ContextArchive } from "./contextArchive";
 import { DeferredToolSchemas, OPTIONAL_BUILTIN_TOOLS } from "./deferredTools";
 import { restoreContext, saveContext } from "./contextState";
 import { buildUserInfoBlock, buildOpenFilesBlock } from "../context/cursorContext";
-import { mcpManager, formatMcpToolResult } from "../integrations/mcpClient";
+import { mcpManager, formatMcpToolResult, mcpResultForCode } from "../integrations/mcpClient";
 import { firstMcpImage } from "../integrations/mcpContent";
 import type { AgentEvent, Attachment, ChatReasoning, Mode, ResponsesReasoning, Step, ToolCall, ToolSchema } from "./types";
 import type { SubagentDef } from "../stores/featureStore";
@@ -59,6 +59,9 @@ import {
 import { logError } from "../logging";
 import { planRelativePath } from "../shared/planPath";
 import { resolveToolName, validateToolInput } from "./toolValidation";
+import { allowedCodeTools } from "./tools/codeToolAllowlist";
+import { toolSignature, unknownArguments } from "./tools/codeToolSignatures";
+import { DEFAULT_SANDBOX_LIMITS, formatSandboxResult, runSandboxedCode, toolAlias } from "./tools/codeSandbox";
 import { VerificationLedger } from "./verification";
 import type { Collaborator } from "./collaborationState";
 import { withExecutionProfile, configuredExecutionProfile, assertExecutionPath, currentExecutionProfile } from "./execution";
@@ -161,6 +164,7 @@ function archivedTranscript(steps: Step[]): string {
  * block stays byte-identical and cacheable instead of changing after step 0.
  */
 const VERBOSE_TOOL_DESCRIPTIONS = new Set([
+	"RunMcpCode",
 	"Task",
 	"Rg",
 	"Shell",
@@ -747,6 +751,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				enableWorkspaceContext,
 				enableWebSearch: webSearchEnabled,
 				enableWebFetch: webFetchEnabled,
+				codeModeMcpTools: opts.codeModeMcpTools,
 				changeOwner,
 				approve,
 				resolveModelOptions: opts.resolveModelOptions,
@@ -910,7 +915,9 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	if (opts.enableWebFetch === false || (currentExecutionProfile().kind === "container" && !currentExecutionProfile().network)) {
 		for (const name of ["BrowserNavigate", "BrowserInspect", "BrowserScreenshot", "BrowserInteract", "BrowserClose", "WebFetch", "WebSearch"]) disabledToolNames.add(name);
 	}
-	if (currentExecutionProfile().kind === "container") for (const name of ["Rg", "CallMcpTool", "FetchMcpResource", "ListMcpResources", "SearchDocs"]) disabledToolNames.add(name);
+	if (currentExecutionProfile().kind === "container") for (const name of ["Rg", "CallMcpTool", "RunMcpCode", "FetchMcpResource", "ListMcpResources", "SearchDocs"]) disabledToolNames.add(name);
+	// Code Mode is opt-in: offered only when at least one connected MCP tool is allowlisted.
+	if (!allowedCodeTools(opts.codeModeMcpTools, mcpSchemas.map(s => s.function.name)).length) disabledToolNames.add("RunMcpCode");
 	if (isSubagent) {
 		// Prevent unbounded recursion of subagents.
 		disabledToolNames.add("Task");
@@ -941,9 +948,15 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			};
 		};
 		const activeOptionalNames = new Set(deferredBuiltins!.activeSchemas().map(schema => schema.function.name));
+		// The model must know the exact sandbox function names without loading MCP schemas.
+		const withCodeTools = (s: ToolSchema): ToolSchema => s.function.name !== "RunMcpCode" ? s : {
+			...s,
+			function: { ...s.function, description: `${s.function.description}\n\n${codeToolCatalog()}` },
+		};
 		const built = [
 			...schemasForMode(m).filter((s) => !disabledToolNames.has(s.function.name) && initialToolNames.has(s.function.name)
-				&& (!OPTIONAL_BUILTIN_TOOLS.has(s.function.name) || activeOptionalNames.has(s.function.name))).map(compact),
+				&& (!OPTIONAL_BUILTIN_TOOLS.has(s.function.name) || activeOptionalNames.has(s.function.name))
+				&& (s.function.name !== "RunMcpCode" || canExecuteMcp(m))).map(compact).map(withCodeTools),
 			...(canExecuteMcp(m) ? deferredTools!.activeSchemas() : []),
 		];
 		schemaCache.set(m, built);
@@ -991,6 +1004,10 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		const active = new Set(deferredTools?.activeSchemas().map(s => s.function.name));
 		mcpSchemas = next;
 		registryFingerprint = fingerprint;
+		if (currentExecutionProfile().kind !== "container") {
+			if (allowedCodeTools(opts.codeModeMcpTools, next.map(s => s.function.name)).length) disabledToolNames.delete("RunMcpCode");
+			else disabledToolNames.add("RunMcpCode");
+		}
 		unavailableCapabilities.clear();
 		deferredTools = new DeferredToolSchemas(archive, next, active);
 		schemaCache.clear();
@@ -998,6 +1015,67 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		system = makeSystem();
 		cursorCtx = { ...cursorCtx, userInfo: `${baseUserInfo}\n\n${capabilityText()}`.trim() };
 		pushSystemNote(`Tool registry changed.\n${capabilityText()}`);
+	};
+	/** Connected MCP tools the user enabled for RunMcpCode (deferred schemas included). */
+	const codeToolNames = () => allowedCodeTools(opts.codeModeMcpTools, mcpSchemas.map(s => s.function.name));
+	/**
+	 * Typed signatures of the sandbox functions, bounded so a large allowlist
+	 * cannot dominate every request; beyond the budget only names are listed.
+	 */
+	const codeToolCatalog = (): string => {
+		const BUDGET = 12_000;
+		const lines: string[] = [];
+		const overflow: string[] = [];
+		let size = 0;
+		for (const name of codeToolNames()) {
+			const schema = mcpSchemas.find(s => s.function.name === name);
+			const line = `tools.${toolSignature(toolAlias(name), schema?.function.parameters)}`;
+			if (size + line.length > BUDGET) { overflow.push(`tools.${toolAlias(name)}`); continue; }
+			lines.push(line);
+			size += line.length + 1;
+		}
+		return `Available functions (\`?\` marks optional parameters; arguments not listed are rejected):\n${lines.join("\n")}${overflow.length ? `\nAlso available (read the tool schema via the MCP catalog for parameters): ${overflow.join(", ")}` : ""}`;
+	};
+	/**
+	 * One MCP call made from the code sandbox. Same gates as a direct call:
+	 * allowlist, schema validation, permission hook, approval, beforeMcp hook,
+	 * per-call timeout. Never throws; failures are returned as tool errors.
+	 */
+	const guardedMcpCall = async (mcpName: string, mcpInput: unknown, parentCallId: string, callSignal: AbortSignal): Promise<{ text: string; isError: boolean }> => {
+		const fail = (text: string) => ({ text, isError: true });
+		if (!canExecuteMcp(mode)) return fail(`MCP tools not allowed in ${mode} mode`);
+		if (!codeToolNames().includes(mcpName)) return fail(`${mcpName} is not enabled for code`);
+		const schema = mcpSchemas.find(s => s.function.name === mcpName);
+		if (!schema) return fail(`${mcpName} is unavailable in the current tool registry`);
+		const args = mcpInput && typeof mcpInput === "object" && !Array.isArray(mcpInput) ? mcpInput : {};
+		const invalid = validateToolInput(schema, args);
+		if (invalid) return fail(`invalid arguments; nothing was executed. ${invalid}`);
+		// Servers often ignore unknown arguments silently (e.g. per_page vs first); a typo must not pass as a valid query.
+		const unknown = unknownArguments(schema.function.parameters, args as Record<string, unknown>);
+		if (unknown.length) return fail(`invalid arguments; nothing was executed. Unknown parameter(s) ${unknown.join(", ")}. Expected: ${toolSignature(toolAlias(mcpName), schema.function.parameters)}`);
+		const preVeto = await onHook?.("preToolUse", { tool: mcpName, tool_input: JSON.stringify(args) }, mcpName, callSignal);
+		if (preVeto) return fail(`blocked by hook: ${preVeto}`);
+		if (approve) {
+			const veto = await onHook?.("permissionRequest", { tool: mcpName, tool_input: JSON.stringify(args) }, mcpName, callSignal);
+			if (veto) return fail(`blocked by permission hook: ${veto}`);
+			const approval = await approve(mcpName, args, parentCallId);
+			await opts.onRunEvent?.({ type: "approval", at: Date.now(), data: { callId: parentCallId, name: mcpName, approved: approval === true, via: "RunMcpCode" } });
+			if (approval !== true) return fail(`user denied ${mcpName}`);
+		}
+		const mcpVeto = await onHook?.("beforeMcp", { tool: mcpName, tool_input: JSON.stringify(args) }, mcpName, callSignal);
+		if (mcpVeto) return fail(`blocked by hook: ${mcpVeto}`);
+		callSignal.throwIfAborted();
+		const callAc = new AbortController();
+		const onAbort = () => callAc.abort();
+		callSignal.addEventListener("abort", onAbort, { once: true });
+		try {
+			const out = await withToolTimeout(mcpManager.callToolDetailed(mcpName, args, callAc.signal), toolTimeoutMs("CallMcpTool"), mcpName, onAbort, callAc.signal);
+			return { text: mcpResultForCode(out), isError: !!out.isError };
+		} catch (e) {
+			return fail(e instanceof Error ? e.message : String(e));
+		} finally {
+			callSignal.removeEventListener("abort", onAbort);
+		}
 	};
 	cursorCtx = { ...cursorCtx, userInfo: `${baseUserInfo}\n\n${capabilityText()}`.trim() };
 	const previousContext = [...history].reverse().find((s) => s.kind === "user" && !s.synthetic && s.context);
@@ -1755,6 +1833,52 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				const preToolVeto = await onHook?.("preToolUse", { tool: resolvedName, tool_input: JSON.stringify(input) }, resolvedName, signal);
 				if (preToolVeto) { results[i] = { status: "error", output: `blocked by hook: ${preToolVeto}` }; return; }
 				await opts.onRunEvent?.({ type: "tool-intent", at: Date.now(), data: { callId: call.id, name: resolvedName, input } });
+				// Local code sandbox: each MCP call it makes passes the same checks as a direct call.
+				if (resolvedName === "RunMcpCode") {
+					if (!canExecuteMcp(mode) || isCoordinator() || disabledToolNames.has(resolvedName)) {
+						results[i] = { status: "error", output: `RunMcpCode not allowed in ${mode} mode` };
+						return;
+					}
+					const allowed = codeToolNames();
+					if (!allowed.length) {
+						results[i] = { status: "error", output: "error: no MCP tools are enabled for code. The user can list read-only tools in the ocursor.codeModeMcpTools setting. Call MCP tools directly instead." };
+						return;
+					}
+					const limitMs = parsed[i].timeoutMs ?? toolTimeoutMs("RunMcpCode");
+					const toolAc = new AbortController();
+					const killTool = () => { try { toolAc.abort(); } catch { /* ignore */ } };
+					const releaseAbort = registerReleasable(registerSubagentAbort, call.id, killTool);
+					emit({ type: "tool-call-started", callId: call.id, name: resolvedName, input, timeoutMs: limitMs > 0 ? limitMs : undefined, startedAt: Date.now() });
+					const onParentAbort = () => killTool();
+					if (signal.aborted) onParentAbort();
+					else signal.addEventListener("abort", onParentAbort, { once: true });
+					const progress: string[] = [];
+					try {
+						const out = await runSandboxedCode({
+							code: String(input.code ?? ""),
+							tools: allowed,
+							signal: toolAc.signal,
+							limits: { timeoutMs: Math.min(DEFAULT_SANDBOX_LIMITS.timeoutMs, limitMs > 5000 ? limitMs - 5000 : DEFAULT_SANDBOX_LIMITS.timeoutMs) },
+							callTool: async (name, args, callSignal) => {
+								const started = Date.now();
+								const res = await guardedMcpCall(name, args, call.id, AbortSignal.any([callSignal, toolAc.signal]));
+								progress.push(`${res.isError ? "✗" : "✓"} ${name} (${Date.now() - started} ms)`);
+								toolCtx.emitToolProgress?.(call.id, `${progress.join("\n")}\n`);
+								return res;
+							},
+						});
+						if (!out.ok) logError("tool.runMcpCode", new Error(out.error ?? "failed"), { callId: call.id, toolCalls: out.toolCalls });
+						results[i] = { status: out.ok ? "completed" : "error", output: formatSandboxResult(out), outcome: { status: out.ok ? "completed" : "failed" } };
+					} catch (e) {
+						logError("tool.runMcpCode", e, { callId: call.id });
+						results[i] = { status: "error", output: `error: ${e instanceof Error ? e.message : String(e)}` };
+					} finally {
+						releaseAbort();
+						signal.removeEventListener("abort", onParentAbort);
+					}
+					finishUi(i);
+					return;
+				}
 				// MCP tool dispatch (same hard timeout + countdown as built-ins).
 				if (resolvedName.startsWith("mcp__") || resolvedName === "CallMcpTool") {
 					const mcpName = resolvedName === "CallMcpTool" ? `mcp__${String(input.server ?? "").trim()}__${String(input.toolName ?? "").trim()}` : resolvedName;

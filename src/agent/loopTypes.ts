@@ -71,6 +71,11 @@ export interface RunAgentOptions {
 	enableWorkspaceContext?: boolean;
 	enableWebSearch?: boolean;
 	enableWebFetch?: boolean;
+	/**
+	 * MCP tool patterns (`mcp__server__tool`, `*` wildcard) the agent may call
+	 * from the local code sandbox (RunMcpCode). Empty = Code Mode disabled.
+	 */
+	codeModeMcpTools?: string[];
 	approve?: (toolName: string, input: any, callId?: string) => Promise<boolean | { approved: false; blockedSubject: string }>;
 	isSubagent?: boolean;
 	/** Read-only parent brief and original user requests for a delegated run. */

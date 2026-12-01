@@ -230,6 +230,23 @@
 						"default": true,
 						"description": "Enable run terminal command suggestions tool"
 					},
+					"ocursor.codeModeMcpTools": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"default": [],
+						"markdownDescription": "Code Mode: MCP tools the agent may call from JavaScript it runs in a local sandbox (`RunMcpCode`), so it can loop, filter and aggregate MCP results without reading every intermediate result. Works with every model. Use `mcp__<server>__<tool>` names; `*` is a wildcard (for example `mcp__gitlab__list_*`). List read-only tools only. Every call still goes through the MCP approval policy and hooks. The sandbox has no filesystem, network or process access (macOS, or Node 25+ elsewhere). Empty disables Code Mode."
+					},
+					"ocursor.programmaticMcpTools": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"default": [],
+						"deprecationMessage": "Renamed to ocursor.codeModeMcpTools.",
+						"markdownDescription": "Deprecated: use `#ocursor.codeModeMcpTools#`. Still read when the new setting is empty."
+					},
 					"ocursor.systemPrompt": {
 						"type": "string",
 						"default": "You are a professional coding assistant extension named OpenCursor.",

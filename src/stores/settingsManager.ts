@@ -16,6 +16,8 @@ export interface Settings {
   enableFileReading: boolean;
   enableTerminalSuggestions: boolean;
   systemPrompt: string;
+  /** MCP tool patterns the agent may call from the local code sandbox (RunMcpCode). */
+  codeModeMcpTools: string[];
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -27,7 +29,11 @@ export const DEFAULT_SETTINGS: Settings = {
   enableFileReading: true,
   enableTerminalSuggestions: true,
   systemPrompt: "You are a professional coding assistant extension named OpenCursor.",
+  codeModeMcpTools: [],
 };
+
+const stringList = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((p): p is string => typeof p === "string" && p.trim() !== "") : [];
 
 export class SettingsManager {
   private static readonly SETTINGS_KEY = "ocursor.settings";
@@ -44,6 +50,10 @@ export class SettingsManager {
       enableFileReading: config.get<boolean>("enableFileReading", DEFAULT_SETTINGS.enableFileReading),
       enableTerminalSuggestions: config.get<boolean>("enableTerminalSuggestions", DEFAULT_SETTINGS.enableTerminalSuggestions),
       systemPrompt: config.get<string>("systemPrompt", DEFAULT_SETTINGS.systemPrompt),
+      // The pre-release name is still honoured so existing settings keep working.
+      codeModeMcpTools: stringList(config.get("codeModeMcpTools")).length
+        ? stringList(config.get("codeModeMcpTools"))
+        : stringList(config.get("programmaticMcpTools")),
     };
   }
 

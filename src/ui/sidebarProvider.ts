@@ -2767,6 +2767,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         enableWorkspaceContext: settings.enableWorkspaceContext,
         enableWebSearch: features.webSearchEnabled !== false,
         enableWebFetch: features.webFetchEnabled !== false,
+        codeModeMcpTools: settings.codeModeMcpTools,
         approve: (toolName, input, callId) => this._approveTool(convId, session, toolName, input, callId),
         customSubagents: features.subagents,
         teams: features.teams,

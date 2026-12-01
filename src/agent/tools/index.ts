@@ -17,7 +17,7 @@ import { browserNavigateTool, browserInspectTool, browserScreenshotTool, browser
 import { webSearchTool, webFetchTool } from "./web";
 import { todoWriteTool, todoReadTool, askQuestionTool, taskTool, waitTool, switchModeTool, writePlanTool } from "./agent";
 import { listAgentsTool, sendAgentMessageTool, followupAgentTool, interruptAgentTool, waitForAgentTool } from "./agent";
-import { callMcpToolTool, fetchMcpResourceTool, listMcpResourcesTool } from "./mcp";
+import { callMcpToolTool, fetchMcpResourceTool, listMcpResourcesTool, runMcpCodeTool } from "./mcp";
 import { readContextTool } from "./context";
 import { goToDefinitionTool, findReferencesTool, workspaceSymbolsTool, renamePreviewTool } from "./language";
 import { runChecksTool, verificationTool, getGoalTool, updateGoalTool } from "./workflow";
@@ -82,6 +82,7 @@ export const TOOLS: Record<string, Tool> = {
   AwaitShell: awaitShellTool,
   EditNotebook: editNotebookTool,
   CallMcpTool: callMcpToolTool,
+  RunMcpCode: runMcpCodeTool,
   FetchMcpResource: fetchMcpResourceTool,
   ListMcpResources: listMcpResourcesTool,
   SwitchMode: switchModeTool,
@@ -96,7 +97,7 @@ const PLAN_WRITE_MODES = new Set<Mode>(["plan", "agent", "debug"]);
 
 // Multitask is a coordinator: it delegates to subagents (Task), manages todos,
 // and may read/search — but it must never mutate files or the shell itself.
-const MULTITASK_BLOCKED = new Set(["StrReplace", "Write", "Delete", "EditNotebook", "Shell", "RunChecks", "WritePlan", "CallMcpTool", "FetchMcpResource"]);
+const MULTITASK_BLOCKED = new Set(["StrReplace", "Write", "Delete", "EditNotebook", "Shell", "RunChecks", "WritePlan", "CallMcpTool", "RunMcpCode", "FetchMcpResource"]);
 for (const name of ["WriteStdin", "BrowserNavigate", "BrowserInspect", "BrowserScreenshot", "BrowserInteract", "BrowserClose"]) MULTITASK_BLOCKED.add(name);
 export const MULTITASK_TOOLS = new Set(
   Object.keys(TOOLS).filter((name) => !MULTITASK_BLOCKED.has(name)),

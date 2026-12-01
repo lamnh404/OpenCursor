@@ -56,7 +56,7 @@ vi.mock("./tools/web", async () => {
 });
 vi.mock("./tools/mcp", async () => {
   const { TOOL_SPECS: s } = await vi.importActual<typeof import("./tools/schemas")>("./tools/schemas");
-  return { callMcpToolTool: fixture.tool(s.CallMcpTool, true), fetchMcpResourceTool: fixture.tool(s.FetchMcpResource, true), listMcpResourcesTool: fixture.tool(s.ListMcpResources) };
+  return { callMcpToolTool: fixture.tool(s.CallMcpTool, true), runMcpCodeTool: fixture.tool(s.RunMcpCode, true), fetchMcpResourceTool: fixture.tool(s.FetchMcpResource, true), listMcpResourcesTool: fixture.tool(s.ListMcpResources) };
 });
 vi.mock("./tools/shared", () => ({
   disposeShellSession: vi.fn(), toolTimeoutMs: () => 0,

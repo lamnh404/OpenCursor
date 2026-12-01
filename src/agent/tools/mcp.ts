@@ -19,6 +19,12 @@ export const callMcpToolTool = defineTool("CallMcpTool", true, async () => ({
   output: "error: MCP tool execution requires the agent's guarded dispatcher",
 }));
 
+// ---- RunMcpCode ----
+// Runs only through the agent loop, which supplies the allowlist and a guarded MCP caller.
+export const runMcpCodeTool = defineTool("RunMcpCode", true, async () => ({
+  output: "error: RunMcpCode requires the agent's guarded dispatcher",
+}));
+
 // ---- FetchMcpResource ----
 export const fetchMcpResourceTool = defineTool("FetchMcpResource", true, async (input, signal, callId, ctx) => {
   const server = String(input?.server ?? "").trim();

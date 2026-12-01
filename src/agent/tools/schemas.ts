@@ -446,6 +446,19 @@ def({
   },
 });
 
+def({
+  name: "RunMcpCode",
+  description: "Run JavaScript in a local sandbox that calls several MCP tools and returns only the processed result, instead of calling the tools one by one and reading every intermediate result. Use it for fan-out, loops, pagination, filtering and aggregation over MCP data (for example: check the latest pipelines of many projects and report only the failed jobs). Prefer a direct MCP call for a single lookup.\n\nThe code is the body of an async function:\n- `await tools.<server>_<tool>(args)` calls an allowed MCP tool, e.g. `tools.gitlab_get_project({ project_id: \"group/repo\" })`. `await callTool(\"mcp__gitlab__get_project\", args)` is equivalent.\n- Each call resolves to a string: the tool's structured result as JSON when it has one (so `JSON.parse` works), otherwise its text output. It throws a `ToolError` when the tool reports an error or the arguments do not match its parameters, so use try/catch for expected failures.\n- `return` the final value (string or JSON-serializable); `console.log` output is also returned.\n- `Object.keys(tools)` lists the callable functions. Only tools the user allowlisted are available.\n- No filesystem, network, `require`, `eval` or timers: data comes only from tools. Limits: 120 s, 50 tool calls, 20,000 characters of output.\n- Calls run through the same approval policy and hooks as direct MCP calls. `Promise.all` is allowed for independent calls.",
+  parameters: {
+    type: "object",
+    properties: {
+      code: { type: "string", description: "Body of an async JavaScript function. Use `await tools.<server>_<tool>(args)` and `return` the result." },
+      description: { type: "string", description: "Clear, concise description of what this code does in 5-10 words" },
+    },
+    required: ["code"],
+  },
+});
+
 // ---------------------------------------------------------------------------
 // Additional workspace tools.
 // ---------------------------------------------------------------------------

@@ -65,6 +65,13 @@ async function start(transport: "http" | "sse", host?: McpHost) {
   return { connection, headers, get waiting() { return waiting; }, get cancelled() { return cancelled; }, changeTools: async () => { toolName = "updated"; await protocol!.sendToolListChanged(); } };
 }
 
+it("does not repeat structuredContent already serialized as text", () => {
+  const same = formatMcpToolResult({ content: [{ type: "text", text: '{"b":2,"a":1}' }], structuredContent: { a: 1, b: 2 } });
+  expect(same).toBe('{"b":2,"a":1}');
+  expect(JSON.parse(same)).toEqual({ a: 1, b: 2 });
+  expect(formatMcpToolResult({ content: [{ type: "text", text: "Summary" }], structuredContent: { a: 1 } })).toBe('Summary\n{"a":1}');
+});
+
 it.each(["http", "sse"] as const)("negotiates %s and preserves typed results/resources/pagination and configured headers", async (transport) => {
   const fixture = await start(transport);
   expect(fixture.connection.connected).toBe(true);

@@ -73,7 +73,7 @@ vi.mock("./tools/web", async () => {
 });
 vi.mock("./tools/mcp", async () => {
 	const { TOOL_SPECS: s } = await vi.importActual<typeof import("./tools/schemas")>("./tools/schemas");
-	return { callMcpToolTool: fixture.tool(s.CallMcpTool, true), fetchMcpResourceTool: fixture.tool(s.FetchMcpResource, true), listMcpResourcesTool: fixture.tool(s.ListMcpResources) };
+	return { callMcpToolTool: fixture.tool(s.CallMcpTool, true), runMcpCodeTool: fixture.tool(s.RunMcpCode, true), fetchMcpResourceTool: fixture.tool(s.FetchMcpResource, true), listMcpResourcesTool: fixture.tool(s.ListMcpResources) };
 });
 vi.mock("./tools/shared", () => ({
 	disposeShellSession: vi.fn(), toolTimeoutMs: () => 0,
@@ -99,6 +99,7 @@ vi.mock("./approvalPolicy", async () => ({
 vi.mock("./prompt", () => ({ systemPrompt: (mode: string) => `You are a coding assistant in ${mode} mode.` }));
 vi.mock("../integrations/mcpClient", async () => ({
 	formatMcpToolResult: (await vi.importActual<typeof import("../integrations/mcpClient")>("../integrations/mcpClient")).formatMcpToolResult,
+	mcpResultForCode: (await vi.importActual<typeof import("../integrations/mcpClient")>("../integrations/mcpClient")).mcpResultForCode,
 	mcpManager: {
 		listTools: () => [{ qualifiedName: "mcp__test__write", server: "test", tool: { name: "write", inputSchema: {} } }],
 		callToolDetailed: fixture.callMcp,
@@ -1170,6 +1171,54 @@ describe("immutable run permissions", () => {
     await run([toolTurn(call("CallMcpTool", { server: "test", toolName: "write", arguments: { value: 1 } }, "mcp")), answer("Blocked")], { onHook: hook });
     expect(fixture.approve).toHaveBeenCalledWith("mcp__test__write", { value: 1 }, "mcp");
     expect(hook).toHaveBeenCalledWith('beforeMcp', { tool: "mcp__test__write", tool_input: '{"value":1}' }, "mcp__test__write", expect.any(AbortSignal));
+    expect(fixture.callMcp).not.toHaveBeenCalled();
+  });
+  it("offers RunMcpCode only when an allowlisted MCP tool is connected", async () => {
+    await run([answer("Done")]);
+    expect(fixture.requests[0].tools?.some(t => t.function.name === "RunMcpCode")).toBe(false);
+    await run([answer("Done")], { codeModeMcpTools: ["mcp__test__*"] });
+    const tool = fixture.requests[1].tools?.find(t => t.function.name === "RunMcpCode");
+    expect(tool?.function.description).toContain("tools.test_write");
+  });
+  it("runs code-made MCP calls through validation, approval and hooks", async () => {
+    const hook = vi.fn(async () => undefined);
+    fixture.callMcp.mockResolvedValueOnce({ content: [{ type: "text", text: '{"ok":true}' }], structuredContent: { ok: true } });
+    const { history } = await run([
+      toolTurn(call("RunMcpCode", { code: `const a = JSON.parse(await tools.test_write({})); let b; try { await callTool("mcp__test__other", {}) } catch (e) { b = e.message } return { a, b }` }, "code")),
+      answer("Done"),
+    ], { codeModeMcpTools: ["mcp__test__write"], onHook: hook });
+    expect(fixture.approve).toHaveBeenCalledWith("mcp__test__write", {}, "code");
+    expect(hook).toHaveBeenCalledWith("beforeMcp", { tool: "mcp__test__write", tool_input: "{}" }, "mcp__test__write", expect.any(AbortSignal));
+    expect(fixture.callMcp).toHaveBeenCalledTimes(1);
+    const result = history.find(s => s.kind === "tool-result" && s.callId === "code");
+    expect(result?.kind === "tool-result" && result.output).not.toContain("error:");
+    expect(result).toMatchObject({ status: "completed" });
+    expect(result?.kind === "tool-result" && result.output).toContain('"ok": true');
+    expect(result?.kind === "tool-result" && result.output).toContain("not available in the code sandbox");
+  });
+  it("lists typed signatures and rejects undeclared arguments before calling the server", async () => {
+    vi.spyOn(mcpManager, "listTools").mockReturnValue([{ qualifiedName: "mcp__test__list", server: "test", tool: { name: "list", inputSchema: { type: "object", properties: { project_id: { type: "string" }, first: { type: "integer" } }, required: ["project_id"] } } }]);
+    const { history } = await run([
+      toolTurn(call("RunMcpCode", { code: `try { await tools.test_list({ project_id: "a", per_page: 3 }) } catch (e) { return e.message }` }, "typo")),
+      answer("Done"),
+    ], { codeModeMcpTools: ["mcp__test__*"] });
+    expect(fixture.requests[0].tools?.find(t => t.function.name === "RunMcpCode")?.function.description).toContain("tools.test_list(args: { project_id: string; first?: number })");
+    expect(fixture.callMcp).not.toHaveBeenCalled();
+    expect(fixture.approve).not.toHaveBeenCalled();
+    expect(history).toContainEqual(expect.objectContaining({ callId: "typo", output: expect.stringContaining("Unknown parameter(s) per_page") }));
+  });
+  it("refuses code-made calls the user denies", async () => {
+    fixture.approve.mockResolvedValueOnce(false);
+    const { history } = await run([
+      toolTurn(call("RunMcpCode", { code: "try { await tools.test_write({}) } catch (e) { return e.message }" }, "denied")),
+      answer("Done"),
+    ], { codeModeMcpTools: ["mcp__test__write"] });
+    expect(fixture.callMcp).not.toHaveBeenCalled();
+    expect(history).toContainEqual(expect.objectContaining({ callId: "denied", output: expect.stringContaining("user denied mcp__test__write") }));
+  });
+  it("rejects RunMcpCode outside agent modes", async () => {
+    const { history } = await run([toolTurn(call("RunMcpCode", { code: "return 1" }, "ask-code")), answer("Done")], { mode: "ask", codeModeMcpTools: ["mcp__test__*"] });
+    expect(history).toContainEqual(expect.objectContaining({ callId: "ask-code", status: "error" }));
     expect(fixture.callMcp).not.toHaveBeenCalled();
   });
   it("validates wrapped MCP arguments against the actual tool schema before requesting approval", async () => {

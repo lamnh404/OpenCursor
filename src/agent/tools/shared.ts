@@ -67,6 +67,8 @@ export const TOOL_TIMEOUT_MS: Record<string, number> = {
   Delete: 60_000,
   EditNotebook: 300_000,
   CallMcpTool: 180_000,
+  // Above the sandbox's own 120 s limit so it can report a clean timeout.
+  RunMcpCode: 150_000,
   FetchMcpResource: 120_000,
   ListMcpResources: 120_000,
   TodoWrite: 120_000,
