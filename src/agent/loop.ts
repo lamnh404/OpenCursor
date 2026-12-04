@@ -8,6 +8,7 @@
  */
 
 import { streamChat, SamplingParams, ModelParams } from "./provider";
+import { isRefusalError } from "./provider/refusal";
 import { responseTokenReservation } from "./providerLimits";
 import { clearOAuthCooldowns, getOAuthQuotaLimits, type OAuthKind } from "./oauth";
 import { getThinkingLevels } from "./oauth/protocols/providers/thinkingLevels.js";
@@ -488,6 +489,39 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	const { prompt, attachments, history: persistedHistory, maxSteps, autoContinue, systemPromptOverride, extraInstructions, enableFileReading, enableTerminalSuggestions, enableWorkspaceContext, approve, isSubagent, customSubagents, teams, activeTeamIds, subagentModel, availableModels, registerSubagentAbort, askUser, onAfterRun, onBeforeShell, onAfterEdit, onHook, signal, emit: rawEmit } = opts;
 	let { apiBaseUrl, apiKey, model, apiKeyPool, maxTokens, contextTokens, sampling, modelParams, anthropic, oauthKind } = opts;
 	let chatOnly = !!oauthKind && !supportsOAuthTools(oauthKind);
+	const switchModel = async (chosenModel: string): Promise<void> => {
+		const switched = (await opts.resolveModelOptions?.(chosenModel)) ?? {};
+		model = switched.model ?? (chosenModel.includes("::") ? chosenModel.slice(chosenModel.indexOf("::") + 2) : chosenModel);
+		if (switched.apiBaseUrl !== undefined) apiBaseUrl = switched.apiBaseUrl;
+		if (switched.apiKey !== undefined) apiKey = switched.apiKey;
+		if ("apiKeyPool" in switched) apiKeyPool = switched.apiKeyPool;
+		if (switched.anthropic !== undefined) anthropic = switched.anthropic;
+		if ("oauthKind" in switched) {
+			oauthKind = switched.oauthKind;
+			chatOnly = !!oauthKind && !supportsOAuthTools(oauthKind);
+		}
+		if (switched.contextTokens !== undefined) contextTokens = switched.contextTokens;
+		if (switched.maxTokens !== undefined) maxTokens = switched.maxTokens;
+		if (switched.sampling !== undefined) sampling = switched.sampling;
+		if (switched.modelParams !== undefined) modelParams = switched.modelParams;
+	};
+	// Once a refusal moves the run to a fallback, it stays there (as Claude Code
+	// does); the next refusal advances to the following fallback.
+	const refusalFallbacks = (opts.refusalFallbackModels ?? []).map((m) => m.trim()).filter(Boolean);
+	let refusalFallbackIndex = 0;
+	const nextRefusalFallback = (): string | undefined => {
+		while (refusalFallbackIndex < refusalFallbacks.length) {
+			const candidate = refusalFallbacks[refusalFallbackIndex++];
+			const scoped = candidate.includes("::");
+			const bare = scoped ? candidate.slice(candidate.indexOf("::") + 2) : candidate;
+			if (bare === model) continue;
+			// A bare id stays on the current provider; skip it when that provider
+			// doesn't offer it (e.g. a Claude id after a Codex content filter).
+			if (!scoped && availableModels?.length && !availableModels.includes(bare)) continue;
+			return candidate;
+		}
+		return undefined;
+	};
 	const chatOnlyCapabilities = "<capabilities>\nThis provider supports chat only. No tools are available. MCP execution is unavailable. Answer using the supplied conversation, attachments and context. Do not request tools, invent tool results, or claim to have read files, executed commands or changed resources. Describe any proposed changes for the user to apply.\n</capabilities>";
 	const collaborators: Collaborator[] = opts.contextState?.agents ?? [];
 	if (opts.contextState) opts.contextState.agents = collaborators;
@@ -752,6 +786,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				enableWebSearch: webSearchEnabled,
 				enableWebFetch: webFetchEnabled,
 				codeModeMcpTools: opts.codeModeMcpTools,
+				refusalFallbackModels: opts.refusalFallbackModels,
 				changeOwner,
 				approve,
 				resolveModelOptions: opts.resolveModelOptions,
@@ -1591,6 +1626,29 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						streamCompleted = true;
 						break;
 					} catch (err) {
+						// Refusals arrive before any answer text, so the visible transcript
+						// holds at most discarded thinking; retry the same request on the next
+						// fallback model instead of ending the run.
+						if (!signal.aborted && isRefusalError(err) && !assistantText && !calls.length && !callIdByIndex.size) {
+							const fallback = nextRefusalFallback();
+							if (fallback) {
+								const refusedModel = model;
+								await switchModel(fallback);
+								thinking = "";
+								finishReason = "";
+								responsesReasoning = undefined;
+								chatReasoning = undefined;
+								emit({
+									type: "retry",
+									attempt: refusalFallbackIndex,
+									max: refusalFallbacks.length,
+									delayMs: 0,
+									error: `${refusedModel} was blocked by its safety classifier. Switching to ${model}.`,
+								});
+								quotaAttempt--;
+								continue;
+							}
+						}
 						const status = (err as { status?: number } | undefined)?.status ?? (err instanceof Error && /\b429\b/.test(err.message) ? 429 : undefined);
 						const progressed = Boolean(assistantText || thinking || calls.length || callIdByIndex.size);
 						if (signal.aborted || progressed || status !== 429 || quotaAttempt > MAX_QUOTA_RETRIES) {
@@ -1625,22 +1683,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						if (oauthKind) clearOAuthCooldowns(oauthKind);
 						const manualWake = wake === "manual" || (typeof wake === "object" && wake.action === "manual");
 						const chosenModel = typeof wake === "object" ? wake.model : undefined;
-						if (chosenModel) {
-							const switched = (await opts.resolveModelOptions?.(chosenModel)) ?? {};
-							model = switched.model ?? (chosenModel.includes("::") ? chosenModel.slice(chosenModel.indexOf("::") + 2) : chosenModel);
-							if (switched.apiBaseUrl !== undefined) apiBaseUrl = switched.apiBaseUrl;
-							if (switched.apiKey !== undefined) apiKey = switched.apiKey;
-							if ("apiKeyPool" in switched) apiKeyPool = switched.apiKeyPool;
-							if (switched.anthropic !== undefined) anthropic = switched.anthropic;
-							if ("oauthKind" in switched) {
-								oauthKind = switched.oauthKind;
-								chatOnly = !!oauthKind && !supportsOAuthTools(oauthKind);
-							}
-							if (switched.contextTokens !== undefined) contextTokens = switched.contextTokens;
-							if (switched.maxTokens !== undefined) maxTokens = switched.maxTokens;
-							if (switched.sampling !== undefined) sampling = switched.sampling;
-							if (switched.modelParams !== undefined) modelParams = switched.modelParams;
-						}
+						if (chosenModel) await switchModel(chosenModel);
 						if ((manualWake || quotaWoke) && quotaAttempt > 0) {
 							quotaAttempt--;
 						}

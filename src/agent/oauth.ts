@@ -11,7 +11,7 @@ import * as vscode from "vscode";
 import * as crypto from "crypto";
 import * as http from "http";
 import { ProviderEvent, ToolSchema, WireMessage } from "./types";
-import { ChatHTTPError } from "./provider";
+import { ChatHTTPError, refusalError } from "./provider";
 import { AnthropicUsageTracker } from "./anthropicUsage";
 import { sseData } from "./provider/sse";
 import { CLAUDE_OAUTH_CONFIG as ANTHROPIC, buildClaudeAuthorizationUrl, buildClaudeMessagesRequest, claudeOAuthHeaders, claudeSeedUuid } from "./oauth/claude";
@@ -1506,7 +1506,7 @@ async function* parseAnthropicStream(reader: ReadableStreamDefaultReader<Uint8Ar
     if (a.name) yield { type: "tool-call", call: { id: a.id || `call_${idx}`, name: a.name, arguments: a.args || "{}" } };
   }
   if (finishReason === "refusal") {
-    throw new ChatHTTPError(400, "claude-code refused the request (safety classifier). Try Opus 5 or another model, or rephrase.");
+    throw refusalError("claude-code refused the request (safety classifier). Try Opus 5 or another model, or rephrase.");
   }
   yield { type: "done", finishReason };
 }

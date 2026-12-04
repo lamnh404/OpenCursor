@@ -147,6 +147,11 @@ export class ChatHTTPError extends Error {
   }
 }
 
+/** A provider safety classifier blocked the request; another model may answer it. */
+export function refusalError(message: string): ChatHTTPError {
+  return Object.assign(new ChatHTTPError(400, message), { refusal: true, retryable: false });
+}
+
 function retryAfterMs(response: Response): number | undefined {
   const value = response.headers.get("retry-after");
   if (!value) return undefined;
@@ -933,7 +938,7 @@ async function* streamAnthropic(opts: {
     yield { type: "tool-call", call: { id: a.id || `call_${idx}`, name: a.name, arguments: a.args || "{}" } };
   }
   if (finishReason === "refusal") {
-    throw new ChatHTTPError(400, "Model refused the request (safety classifier). Try Opus 5 or another model, or rephrase.");
+    throw refusalError("Model refused the request (safety classifier). Try Opus 5 or another model, or rephrase.");
   }
   yield { type: "done", finishReason };
 }

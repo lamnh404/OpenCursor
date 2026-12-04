@@ -76,6 +76,12 @@ export interface RunAgentOptions {
 	 * from the local code sandbox (RunMcpCode). Empty = Code Mode disabled.
 	 */
 	codeModeMcpTools?: string[];
+	/**
+	 * Models tried in order when the active model's safety classifier refuses a
+	 * request (bare ids stay on the current provider; `provider::model` switches).
+	 * Empty = surface the refusal without switching.
+	 */
+	refusalFallbackModels?: string[];
 	approve?: (toolName: string, input: any, callId?: string) => Promise<boolean | { approved: false; blockedSubject: string }>;
 	isSubagent?: boolean;
 	/** Read-only parent brief and original user requests for a delegated run. */

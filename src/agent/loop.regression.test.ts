@@ -458,6 +458,63 @@ describe("runAgent PR 170 regressions", () => {
 	});
 });
 
+describe("runAgent safety-classifier refusal fallback", () => {
+	const refused = () => { throw Object.assign(new Error("claude-code refused the request (safety classifier). Try Opus 5 or another model, or rephrase."), { status: 400, refusal: true }); };
+
+	it("retries the same request on the next fallback model and stays on it", async () => {
+		const { events } = await run([
+			refused,
+			toolTurn(call("Read", { path: "audit.ts" }, "read-1")),
+			answer("Security review complete."),
+		], { model: "claude-opus-5-5", oauthKind: "claude-code", refusalFallbackModels: ["claude-opus-5", "claude-sonnet-5-5"] });
+		expect(fixture.requests.map((request) => request.model)).toEqual(["claude-opus-5-5", "claude-opus-5", "claude-opus-5"]);
+		expect(fixture.requests[1].messages).toEqual(fixture.requests[0].messages);
+		expect(events).toContainEqual(expect.objectContaining({ type: "retry", error: expect.stringContaining("Switching to claude-opus-5") }));
+		expectFinished(events, "Security review complete.", 3);
+	});
+
+	it("walks the list, skips the refused model, and surfaces the refusal once it is exhausted", async () => {
+		const { events } = await run([refused, refused], {
+			model: "claude-opus-5-5", oauthKind: "claude-code", refusalFallbackModels: ["claude-opus-5-5", "claude-sonnet-5-5"],
+		});
+		expect(fixture.requests.map((request) => request.model)).toEqual(["claude-opus-5-5", "claude-sonnet-5-5"]);
+		expect(events).toContainEqual(expect.objectContaining({ type: "error", message: expect.stringContaining("safety classifier") }));
+	});
+
+	it("skips bare fallbacks the current provider does not offer", async () => {
+		const { events } = await run([refused, answer("Answered by Sonnet.")], {
+			model: "claude-opus-5-5", oauthKind: "claude-code", refusalFallbackModels: ["claude-opus-5", "claude-sonnet-5-5"],
+			availableModels: ["claude-opus-5-5", "claude-sonnet-5-5"],
+		});
+		expect(fixture.requests.map((request) => request.model)).toEqual(["claude-opus-5-5", "claude-sonnet-5-5"]);
+		expectFinished(events, "Answered by Sonnet.", 2);
+	});
+
+	it("does not switch when no fallback is configured", async () => {
+		const { events } = await run([refused], { model: "claude-opus-5-5", oauthKind: "claude-code", refusalFallbackModels: [] });
+		expect(fixture.requests).toHaveLength(1);
+		expect(events).toContainEqual(expect.objectContaining({ type: "error", message: expect.stringContaining("safety classifier") }));
+	});
+
+	it("routes a provider-scoped fallback through resolveModelOptions", async () => {
+		const resolveModelOptions = vi.fn((next: string) => ({ model: next.slice(next.indexOf("::") + 2), oauthKind: undefined, anthropic: true, apiBaseUrl: "https://api.anthropic.invalid" }));
+		const { events } = await run([refused, answer("Answered by the API-key model.")], {
+			model: "claude-opus-5-5", oauthKind: "claude-code", refusalFallbackModels: ["anthropic::claude-opus-5"], resolveModelOptions,
+		});
+		expect(resolveModelOptions).toHaveBeenCalledWith("anthropic::claude-opus-5");
+		expect(fixture.requests[1]).toEqual(expect.objectContaining({ model: "claude-opus-5", oauthKind: undefined, anthropic: true, apiBaseUrl: "https://api.anthropic.invalid" }));
+		expectFinished(events, "Answered by the API-key model.", 2);
+	});
+
+	it("does not replay a refusal that arrives after visible answer text", async () => {
+		const { events } = await run([
+			() => (function* (): Generator<ProviderEvent> { yield { type: "text-delta", text: "Partial" }; refused(); })() as unknown as ProviderEvent[],
+		], { model: "claude-opus-5-5", oauthKind: "claude-code", refusalFallbackModels: ["claude-opus-5"] });
+		expect(fixture.requests).toHaveLength(1);
+		expect(events).toContainEqual(expect.objectContaining({ type: "error" }));
+	});
+});
+
 describe("runAgent context consumption", () => {
 	it.each([true, false])("loads only a discovered MCP schema and preserves approval (approved=%s)", async (approved) => {
 		const connected = Array.from({ length: 12 }, (_, i) => ({

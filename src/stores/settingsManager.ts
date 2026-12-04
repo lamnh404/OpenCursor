@@ -18,6 +18,8 @@ export interface Settings {
   systemPrompt: string;
   /** MCP tool patterns the agent may call from the local code sandbox (RunMcpCode). */
   codeModeMcpTools: string[];
+  /** Models tried in order when the active model's safety classifier refuses a request. */
+  refusalFallbackModels: string[];
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -30,6 +32,7 @@ export const DEFAULT_SETTINGS: Settings = {
   enableTerminalSuggestions: true,
   systemPrompt: "You are a professional coding assistant extension named OpenCursor.",
   codeModeMcpTools: [],
+  refusalFallbackModels: ["claude-opus-5", "claude-sonnet-5-5"],
 };
 
 const stringList = (value: unknown): string[] =>
@@ -54,6 +57,7 @@ export class SettingsManager {
       codeModeMcpTools: stringList(config.get("codeModeMcpTools")).length
         ? stringList(config.get("codeModeMcpTools"))
         : stringList(config.get("programmaticMcpTools")),
+      refusalFallbackModels: stringList(config.get("refusalFallbackModels", DEFAULT_SETTINGS.refusalFallbackModels)),
     };
   }
 
