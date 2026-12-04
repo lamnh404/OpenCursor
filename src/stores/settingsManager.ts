@@ -32,7 +32,7 @@ export const DEFAULT_SETTINGS: Settings = {
   enableTerminalSuggestions: true,
   systemPrompt: "You are a professional coding assistant extension named OpenCursor.",
   codeModeMcpTools: [],
-  refusalFallbackModels: ["claude-opus-5", "claude-sonnet-5-5"],
+  refusalFallbackModels: ["claude-opus-5", "claude-sonnet-5-5", "claude-opus-4-8"],
 };
 
 const stringList = (value: unknown): string[] =>

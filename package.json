@@ -245,7 +245,8 @@
 						},
 						"default": [
 							"claude-opus-5",
-							"claude-sonnet-5-5"
+							"claude-sonnet-5-5",
+							"claude-opus-4-8"
 						],
 						"markdownDescription": "Models tried in order when the active model's safety classifier refuses a request (for example Opus 5.5 on security questions), like Claude Code's automatic fallback. Bare ids stay on the current provider; use `provider::model` to switch provider. The run stays on the fallback afterwards. Empty disables automatic switching."
 					},
