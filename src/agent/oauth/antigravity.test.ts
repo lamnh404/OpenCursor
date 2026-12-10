@@ -49,19 +49,19 @@ describe("Antigravity OAuth protocol identity", () => {
     expect(ANTIGRAVITY_CONFIG.onboardUserUrl).toBe("https://cloudcode-pa.googleapis.com/v1internal:onboardUser");
   });
 
-  it("uses the Antigravity Hub 2.24.0 identity on every endpoint purpose", () => {
+  it("uses the Antigravity Hub 2.33.0 identity on every endpoint purpose", () => {
     expect(antigravityHeaders("fixture-token", { purpose: "generation" })).toEqual({
       authorization: "Bearer fixture-token", "content-type": "application/json",
-      "user-agent": "antigravity/hub/2.24.0 darwin/arm64", accept: "text/event-stream",
+      "user-agent": "antigravity/hub/2.33.0 darwin/arm64", accept: "text/event-stream",
     });
     expect(antigravityHeaders("fixture-token", { purpose: "catalog" })).toEqual({
       authorization: "Bearer fixture-token", "content-type": "application/json",
-      "user-agent": "antigravity/hub/2.24.0 darwin/arm64",
-      "x-client-name": "antigravity", "x-client-version": "2.24.0",
+      "user-agent": "antigravity/hub/2.33.0 darwin/arm64",
+      "x-client-name": "antigravity", "x-client-version": "2.33.0",
     });
     expect(antigravityHeaders("fixture-token", { purpose: "project" })).toEqual({
       authorization: "Bearer fixture-token", "content-type": "application/json",
-      "user-agent": "antigravity/hub/2.24.0 darwin/arm64", "x-request-source": "local",
+      "user-agent": "antigravity/hub/2.33.0 darwin/arm64", "x-request-source": "local",
     });
   });
 

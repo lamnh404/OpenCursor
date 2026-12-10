@@ -289,6 +289,49 @@ describe("OAuth account failover", () => {
     expect(seen).toEqual(["token-0", "token-1", "token-2", "token-0"]);
   });
 
+  it("sends every request of a pinned chat through that account, ignoring round-robin", async () => {
+    const accounts = await seed("claude-code", { strategy: "round-robin", accounts: [{}, {}, {}] });
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => { seen.push(token(init)!); return success("claude-code"); }));
+    for (let i = 0; i < 3; i++) for await (const _event of streamOAuthChat("claude-code", { ...options("claude-code"), accountId: accounts[2].id })) { /* consume */ }
+    expect(seen).toEqual(["token-2", "token-2", "token-2"]);
+  });
+
+  it("does not fail a pinned chat over to another account when its account is rate limited", async () => {
+    const accounts = await seed("claude-code", { accounts: [{}, {}] });
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      seen.push(token(init)!);
+      return token(init) === "token-0" ? new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 }) : success("claude-code");
+    }));
+    const run = async () => { for await (const _event of streamOAuthChat("claude-code", { ...options("claude-code"), accountId: accounts[0].id })) { /* consume */ } };
+    await expect(run()).rejects.toMatchObject({ status: 429, retryable: false });
+    expect(seen).toEqual(["token-0"]);
+  });
+
+  it("reports a pinned account that is disconnected or disabled instead of switching accounts", async () => {
+    const accounts = await seed("claude-code", { accounts: [{ email: "work@example.com" }, {}] });
+    const fetch = vi.fn(async () => success("claude-code")); vi.stubGlobal("fetch", fetch);
+    const run = async (accountId: string) => { for await (const _event of streamOAuthChat("claude-code", { ...options("claude-code"), accountId })) { /* consume */ } };
+    await expect(run("claude-code:gone")).rejects.toThrow("no longer connected");
+    await setAccountEnabled(accounts[0].id, false);
+    await expect(run(accounts[0].id)).rejects.toThrow(/work@example\.com\) is disabled/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("applies a chat's pin only to requests for the same provider kind", async () => {
+    await seed("claude-code", { strategy: "round-robin", accounts: [{ id: "claude-code:a" }, { id: "claude-code:b" }] });
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => { seen.push(token(init)!); return success("claude-code"); }));
+    const send = async (oauthAccountId: string) => {
+      for await (const _event of streamChat({ apiBaseUrl: "", apiKey: "", oauthKind: "claude-code", oauthAccountId, maxRetries: 1, ...options("claude-code") })) { /* consume */ }
+    };
+    await send("claude-code:b"); await send("claude-code:b");
+    // A Codex pin is ignored for Claude requests, which fall back to balancing.
+    await send("codex:x"); await send("codex:x");
+    expect(seen).toEqual(["token-1", "token-1", "token-0", "token-1"]);
+  });
+
   it.each(["highest-limit", "nearest-reset"] as const)("retains %s ranking with same-kind failover", async strategy => {
     await seed("codex", { strategy });
     const seen: string[] = [];

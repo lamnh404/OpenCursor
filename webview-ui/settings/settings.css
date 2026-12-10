@@ -243,6 +243,13 @@ input.fc-title-input { padding: 6px 8px; }
 .modal.modal-sm { width: min(420px, 92vw); }
 .fc-help { font-size: 11px; font-weight: 400; color: var(--fg-dim); line-height: 1.45; }
 .fc-help code { font-family: var(--vscode-editor-font-family, monospace); font-size: 10.5px; }
+/* A fieldset used only to disable its controls together, with no visual frame. */
+.plain-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.plain-fieldset:disabled { opacity: .5; }
+.plain-fieldset:disabled * { cursor: not-allowed; }
+/* Settings that stay saved but are ignored while another setting overrides them. */
+.is-overridden .row-title, td.is-overridden { color: var(--fg-dim); }
+td.is-overridden { font-style: italic; }
 .fc-mono { font-family: var(--vscode-editor-font-family, monospace); font-size: 11.5px; line-height: 1.5; resize: vertical; }
 .fc-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .fc-field-actions { display: flex; gap: 4px; }

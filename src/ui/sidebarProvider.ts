@@ -10,7 +10,7 @@
 import * as vscode from "vscode";
 import { SettingsManager } from "../stores/settingsManager";
 import { runAgent } from "../agent/loop";
-import type { CompactionDecision } from "../agent/loopTypes";
+import type { CompactionDecision, QuotaWake } from "../agent/loopTypes";
 import { getThinkingLevels } from "../agent/oauth/protocols/providers/thinkingLevels.js";
 import { AgentEvent, Mode, Attachment } from "../agent/types";
 import { listModels, generateTitle, pickModel, completeText } from "../agent/provider";
@@ -30,9 +30,10 @@ import * as oauth from "../agent/oauth";
 import { recordUsage } from "../stores/usageStore";
 import { DEFAULT_APPROVAL, evaluateApproval, deniedSubject, actionTypeForCall, actionTypesForCall, subjectFor, type ApprovalActionType, type ApprovalMode, type ApprovalPolicy } from "../agent/approvalPolicy";
 import { stripModelScope, suggestPattern } from "./sidebar/approvalSuggest";
-import type { PendingApproval, RunSession } from "./sidebar/session";
+import type { PendingApproval, QuotaResumeOptions, RunSession } from "./sidebar/session";
 import { runHooks, runBlockingHooks } from "../integrations/hooksRunner";
 import { findWorkspaceRoot, getWorkspaceRoot, safePath, withWorkspaceRoot } from "../context/workspaceUtils";
+import { agentTouchedPaths } from "../shared/touchedPaths";
 import { allPersonas, getPersona } from "../agent/personas";
 import { pendingChanges, computeHunks } from "../stores/pendingChanges";
 import { applyEvent, closeTrailingThinking, forceSettleOpenWork, parseMentionTokens, reopenInterruptedWorkForResume, renderMentionTokens, setQuestionAnswers, turnsToTranscript, type AgentEvent as SharedAgentEvent, type Turn } from "../shared/turns";
@@ -161,7 +162,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     });
   }
 
-  private async _submitMessage(data: { convId?: string | null; text: string; attachments?: Attachment[]; model?: string; mode?: Mode; requestId?: string }) {
+  private async _submitMessage(data: { convId?: string | null; text: string; attachments?: Attachment[]; model?: string; mode?: Mode; requestId?: string; oauthAccountId?: string }) {
     await this._workflowReady;
     if (this._disposed) return;
     if (!data.text?.trim() && !data.attachments?.length) return;
@@ -179,6 +180,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     const effectiveMode = data.mode ?? convMeta?.mode ?? this._currentMode;
     if (convMeta && (convMeta.model !== effectiveModel || convMeta.mode !== effectiveMode)) {
       await this._store.update(id, { model: effectiveModel, mode: effectiveMode });
+    }
+    // A chat created by this send has no record to have received its account pick yet.
+    if (created && typeof data.oauthAccountId === "string") {
+      await this._store.update(id, { oauthAccountId: data.oauthAccountId || undefined });
     }
     const item: QueuedMessage = { id: data.requestId || randomUUID(), text: data.text, attachments: data.attachments,
       model: effectiveModel, mode: effectiveMode, createdAt: Date.now(), status: "queued" };
@@ -606,6 +611,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           await this._sendInitialState();
           this._webviewReady = true;
           for (const mention of this._pendingMentions.splice(0)) this._view?.webview.postMessage({ type: "insertMention", mention });
+          // Model listing hits the network (up to 30 s per provider); it must not
+          // hold back readiness, or Add to Chat mentions stay queued until it ends.
+          await this._handleFetchModels();
           break;
         case "sendMessage":
           if (data.fromIndex == null) {
@@ -622,6 +630,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           await this._store.setWorkspaceState(data.state as Partial<ChatWorkspaceState>);
           break;
         case "queueAction":
+          if ((data.action === "run" || data.action === "resume429") && typeof data.convId === "string") {
+            const account = this._accountChoice(data.account);
+            if (account !== undefined) await this._setConversationAccount(data.convId, account, true);
+          }
           await this._queueAction(data.convId, data.id, data.action, typeof data.model === "string" && data.model ? data.model : undefined);
           break;
         case "steerMessage":
@@ -672,9 +684,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           await this._handleMessage("Continue", undefined, { convId: data.convId, model: data.model, mode: data.mode });
           break;
         case "resumeQuotaWait":
-          this._resumeQuotaWait(data.convId ?? this._activeId, {
+          await this._resumeQuotaWait(data.convId ?? this._activeId, {
             callId: typeof data.callId === "string" ? data.callId : undefined,
             model: typeof data.model === "string" && data.model ? data.model : undefined,
+            account: this._accountChoice(data.account),
           });
           break;
         case "resolveCompaction": {
@@ -689,6 +702,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           await this._resumeCheckpoint(data.convId ?? this._activeId, {
             callId: typeof data.callId === "string" ? data.callId : undefined,
             model: typeof data.model === "string" && data.model ? data.model : undefined,
+            account: this._accountChoice(data.account),
           });
           break;
         case "revertToMessage": {
@@ -883,6 +897,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           }
           break;
         }
+        case "selectAccount": {
+          const account = this._accountChoice(data.accountId);
+          const targetId = typeof data.convId === "string" ? data.convId : this._activeId;
+          if (account !== undefined && targetId) await this._setConversationAccount(targetId, account, false);
+          break;
+        }
         case "saveModelOptions": {
           const features = this.featureStore.get();
           await this.featureStore.set({ modelOptions: { ...features.modelOptions, [this._optionsKeyFor(data.modelId)]: data.options as ModelOption[] } });
@@ -899,7 +919,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           break;
         }
         case "openFile":
-          await this._openFile(data.path, data.startLine, data.endLine);
+          await this._openFile(data.path, data.startLine, data.endLine, typeof data.convId === "string" ? data.convId : undefined);
           break;
         case "getFileIcon": {
           const icon = resolveFileIcon(data.filename);
@@ -960,7 +980,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
    * conversation's worktree), extension storage, or files with tracked agent
    * edits. UNC / network paths are refused before any file system access.
    */
-  private _openablePath(input: string): string {
+  private _openablePath(input: string, convId?: string): string {
     if (typeof input !== "string" || /^(?:\\\\|\/\/)/.test(input.trim())) throw new Error("network paths cannot be opened from chat");
     const resolved = safePath(input);
     if (/^(?:\\\\|\/\/)/.test(resolved)) throw new Error("network paths cannot be opened from chat");
@@ -973,8 +993,18 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       const relative = path.relative(path.resolve(root), resolved);
       return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
     });
-    if (!inside && !pendingChanges.has(resolved)) throw new Error("the path is outside the workspace");
+    if (!inside && !pendingChanges.has(resolved) && !this._touchedByAgent(resolved, convId)) throw new Error("the path is outside the workspace");
     return resolved;
+  }
+
+  /** True when the agent itself read or wrote this exact path in the conversation (live run first, then saved). */
+  private _touchedByAgent(resolved: string, convId = this._activeId ?? undefined): boolean {
+    if (!convId) return false;
+    const turns = this._sessions.get(convId)?.turns ?? this._store.get(convId)?.turns;
+    for (const touched of agentTouchedPaths(turns)) {
+      try { if (safePath(touched) === resolved) return true; } catch { /* unusable path */ }
+    }
+    return false;
   }
 
   /** Save a user edit of assistant text or reasoning to the transcript and the model history. */
@@ -1174,21 +1204,31 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async _openFile(relPath: string, startLine?: number, endLine?: number) {
+  private async _openFile(relPath: string, startLine?: number, endLine?: number, convId?: string) {
     if (!relPath) {
       return;
     }
     try {
       // Use the same resolver as tools so model-facing `/workspace/...` paths
       // become this workspace on Windows instead of the nonexistent C:\workspace.
-      const uri = vscode.Uri.file(this._openablePath(relPath));
+      const uri = vscode.Uri.file(this._openablePath(relPath, convId));
       // Race open so a missing/network path cannot hang the extension host forever.
-      const doc = await Promise.race([
-        vscode.workspace.openTextDocument(uri),
-        new Promise<never>((_, rej) =>
-          setTimeout(() => rej(new Error("timed out opening file (path missing or unreachable)")), 5_000),
-        ),
-      ]);
+      let doc: vscode.TextDocument;
+      try {
+        doc = await Promise.race([
+          vscode.workspace.openTextDocument(uri),
+          new Promise<never>((_, rej) =>
+            setTimeout(() => rej(new Error("timed out opening file (path missing or unreachable)")), 5_000),
+          ),
+        ]);
+      } catch (err: any) {
+        // Binary files (images, PDFs) can't be text documents; let VS Code pick a viewer.
+        if (/binary|cannot be opened as text/i.test(String(err?.message || err))) {
+          await vscode.commands.executeCommand("vscode.open", uri);
+          return;
+        }
+        throw err;
+      }
       const editor = await vscode.window.showTextDocument(doc, { preview: true });
       if (startLine) {
         const s = Math.max(0, startLine - 1);
@@ -1243,6 +1283,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       activeId: this._activeId,
       turns: activeTurns,
       usedTokens: active?.usedTokens,
+      oauthAccountId: active?.oauthAccountId ?? "",
+      oauthAccounts: this._oauthAccountChoices(),
       allowModelOutputEdits: active?.allowModelOutputEdits === true,
       workspaceRoot: active?.workspaceRoot,
       personas: allPersonas(features.customPersonas).map((p) => ({ id: p.id, name: p.name, description: p.description })),
@@ -1273,7 +1315,6 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         this._view?.webview.postMessage({ type: "approvalRequest", convId: info.convId, request: info });
       }
     }
-    await this._handleFetchModels();
   }
 
   /** Save both representations together so a reload can resume the visible work. */
@@ -1351,6 +1392,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       personaId: this._pendingPersonaId,
       selectedModel: settings.model,
       mode: this._currentMode,
+      oauthAccountId: "",
     });
     this._sendConversations();
     this._sendWorkflowState();
@@ -1388,6 +1430,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       selectedModel,
       mode,
       usedTokens: conv.usedTokens,
+      oauthAccountId: conv.oauthAccountId ?? "",
       running: this._sessions.has(id),
       workspaceRoot: conv.workspaceRoot,
       allowModelOutputEdits: conv.allowModelOutputEdits === true,
@@ -1452,6 +1495,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       teams: this._teamSummaries(features),
       activeTeamIds: features.activeTeamIds ?? [],
       refineModel: features.refineModel ?? "",
+      oauthAccounts: this._oauthAccountChoices(),
       uiPrefs: {
         chatTextSize: features.chatTextSize ?? "default",
         motion: features.motion ?? "full",
@@ -1462,6 +1506,15 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         historyPanelSide: historyPanelSide(),
       },
     });
+  }
+
+  /** Connected OAuth accounts a chat can be pinned to; never includes credentials. */
+  private _oauthAccountChoices(): { id: string; kind: string; label: string; disabled?: boolean }[] {
+    return oauth.listAccounts().map((a) => ({
+      id: a.id, kind: a.kind,
+      label: a.email || a.accountId || a.id.slice(a.id.indexOf(":") + 1),
+      ...(a.disabled ? { disabled: true } : {}),
+    }));
   }
 
   /** Resolve the system prompt for the active conversation's persona. */
@@ -1510,7 +1563,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     });
   }
 
-  private _waitForQuotaReset(session: RunSession, resumeAt: number, signal?: AbortSignal, callId?: string): Promise<"timer" | "manual" | { action: "manual"; model?: string }> {
+  private _waitForQuotaReset(session: RunSession, resumeAt: number, signal?: AbortSignal, callId?: string): Promise<"timer" | "manual" | QuotaWake> {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         const err = new Error("cancelled");
@@ -1524,10 +1577,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         waiters.delete(onManual);
         signal?.removeEventListener("abort", onAbort);
       };
-      const onManual = (opts?: { callId?: string; model?: string }) => {
+      const onManual = (opts?: QuotaResumeOptions) => {
         if (opts?.callId && callId && opts.callId !== callId) return;
         cleanup();
-        resolve(opts?.model ? { action: "manual", model: opts.model } : "manual");
+        resolve(opts?.model || opts?.account !== undefined
+          ? { action: "manual", ...(opts.model ? { model: opts.model } : {}), ...(opts.account !== undefined ? { account: opts.account } : {}) }
+          : "manual");
       };
       const onTimer = () => {
         cleanup();
@@ -1609,31 +1664,61 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     session?.compactionWaiters?.get(callId ?? "")?.(decision);
   }
 
-  private _resumeQuotaWait(convId?: string | null, opts?: { callId?: string; model?: string }): void {
+  /**
+   * Validate an account choice from the webview: "" = Auto, a connected account
+   * id = pin, anything else (absent, unknown) = leave the chat's choice alone.
+   */
+  private _accountChoice(value: unknown): string | undefined {
+    if (typeof value !== "string") return undefined;
+    if (!value) return "";
+    return oauth.listAccounts().some((a) => a.id === value) ? value : undefined;
+  }
+
+  /** Persist a chat's account pin; `notify` mirrors a choice made outside the composer onto its chip. */
+  private async _setConversationAccount(id: string, account: string, notify: boolean): Promise<void> {
+    if (!this._store.has(id)) return;
+    await this._store.update(id, { oauthAccountId: account || undefined });
+    if (notify && id === this._activeId) this._view?.webview.postMessage({ type: "accountSelected", convId: id, accountId: account });
+  }
+
+  private async _resumeQuotaWait(convId?: string | null, opts?: QuotaResumeOptions): Promise<void> {
     const id = convId ?? this._activeId;
-    if (id && opts?.model && !opts?.callId && this._store.has(id)) {
-      void this._store.update(id, { model: opts.model });
-      void this.settingsManager.saveSettings({ model: opts.model });
+    // Wake the waiting run first: it reads the new model/account from the wake itself.
+    const session = id ? this._sessions.get(id) : undefined;
+    for (const resume of [...session?.quotaWaiters ?? []]) {
+      try { resume(opts); } catch { /* ignore */ }
+    }
+    // A subagent card's choice applies to that child only; the chat keeps its own.
+    if (!id || opts?.callId || !this._store.has(id)) return;
+    if (opts?.model) {
+      await this._store.update(id, { model: opts.model });
+      await this.settingsManager.saveSettings({ model: opts.model });
       if (id === this._activeId) {
         this._view?.webview.postMessage({ type: "modelSelected", model: opts.model });
       }
     }
-    const session = id ? this._sessions.get(id) : undefined;
-    if (!session?.quotaWaiters) return;
-    for (const resume of [...session.quotaWaiters]) {
-      try { resume(opts); } catch { /* ignore */ }
-    }
+    if (opts?.account !== undefined) await this._setConversationAccount(id, opts.account, true);
   }
 
-  private async _resumeCheckpoint(convId?: string | null, opts?: { callId?: string; model?: string }): Promise<void> {
+  private async _resumeCheckpoint(convId?: string | null, opts?: QuotaResumeOptions): Promise<void> {
     await this._workflowReady;
     const id = convId ?? this._activeId;
     if (!id || this._disposed || this._deleting.has(id) || !this._store.has(id)) return;
     if (this._sessions.has(id)) {
-      this._resumeQuotaWait(id, opts);
+      await this._resumeQuotaWait(id, opts);
       return;
     }
+    // The resumed run reads the chat's pin when it starts.
+    if (!opts?.callId && opts?.account !== undefined) await this._setConversationAccount(id, opts.account, true);
     const conv = this._store.get(id);
+    // A subagent's account choice belongs to that child; the chat's own pin stays as it was.
+    if (conv && opts?.callId && opts.account !== undefined) {
+      const collab = conv.contextState?.agents?.find((a) => a.id === opts.callId);
+      if (collab) {
+        collab.oauthAccountId = opts.account;
+        await this._store.update(id, { contextState: conv.contextState });
+      }
+    }
     if (conv && opts?.model) {
       if (opts.callId) {
         const collab = conv.contextState?.agents?.find((a) => a.id === opts.callId);
@@ -2669,6 +2754,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         else session.abort.signal.addEventListener("abort", abortTitle, { once: true });
         generateTitle(prov.baseUrl, apiKey, prov.model, text, prov.anthropic, prov.oauthKind, {
           apiKeyPool: prov.apiKeyPool,
+          oauthAccountId: prov.oauthKind ? this._store.getMetadata(convId)?.oauthAccountId : undefined,
           signal: titleAbort.signal,
           onUsage: (event) => {
             if (this.featureStore.get().trackUsage !== false) void recordUsage(event.model ?? prov.model, event.promptTokens ?? 0, event.completionTokens ?? 0, event);
@@ -2744,6 +2830,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         model: prov.model,
         anthropic: prov.anthropic,
         oauthKind: prov.oauthKind,
+        oauthAccountId: this._store.getMetadata(convId)?.oauthAccountId,
         mode,
         // The AI receives the text as-is, <attached /> tags included; the
         // resolved context blocks for those tags are appended after it.
@@ -2773,7 +2860,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         customSubagents: features.subagents,
         teams: features.teams,
         activeTeamIds: features.activeTeamIds,
-        subagentModel: features.subagentModel,
+        // When the agent chooses, the configured subagent model is off everywhere (summaries included).
+        subagentModel: features.agentChoosesSubagentModel ? "" : features.subagentModel,
+        agentChoosesSubagentModel: features.agentChoosesSubagentModel === true,
         availableModels: this._modelsForProvider(prov.providerId, prov.oauthKind),
         resolveModelOptions: (childModel) => {
           if (!childModel.includes("::")) {

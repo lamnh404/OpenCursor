@@ -12,7 +12,7 @@ import * as React from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ToolCard, TaskActivityContext } from "./Tool";
+import { ToolCard, TaskActivityContext, ModelPickerContext } from "./Tool";
 import { vscode } from "../../shared/vscode";
 import type { ToolBlock } from "../types";
 
@@ -144,6 +144,31 @@ describe("Tool keyboard interaction", () => {
     act(() => resumeBtn.click());
     expect(onOpen).not.toHaveBeenCalled();
     expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeCheckpoint", callId: "task-cancelled" });
+  });
+
+  it("sends the account picked on a stopped subagent card with resumeCheckpoint", () => {
+    const accounts = [
+      { id: "claude-code:work", kind: "claude-code" as const, label: "work@example.com" },
+      { id: "claude-code:spare", kind: "claude-code" as const, label: "spare@example.com" },
+    ];
+    const block: ToolBlock = { kind: "tool", name: "Task", callId: "task-cancelled", status: "error", subStatus: "cancelled", result: "(cancelled)", input: { description: "Inspect routing", model: "__oauth__:claude-code::claude-opus-5-5" } };
+    act(() => root.render(
+      <ModelPickerContext.Provider value={{ models: [], modelList: [], selectedModel: "__oauth__:claude-code::claude-opus-5-5", oauthAccounts: accounts, oauthAccountId: "claude-code:work" }}>
+        <ToolCard block={block} />
+      </ModelPickerContext.Provider>,
+    ));
+    act(() => container.querySelector<HTMLButtonElement>(".sub-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "resumeCheckpoint", callId: "task-cancelled" });
+
+    act(() => container.querySelector<HTMLElement>(".resume-account-select")!.click());
+    act(() => document.querySelector<HTMLElement>('[aria-label="Use spare@example.com"]')!.click());
+    act(() => container.querySelector<HTMLButtonElement>(".sub-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "resumeCheckpoint", callId: "task-cancelled", account: "claude-code:spare" });
+
+    act(() => container.querySelector<HTMLElement>(".resume-account-select")!.click());
+    act(() => document.querySelector<HTMLElement>('[aria-label="Use Auto"]')!.click());
+    act(() => container.querySelector<HTMLButtonElement>(".sub-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "resumeCheckpoint", callId: "task-cancelled", account: "" });
   });
 
   it("expands and collapses a plan with the keyboard", () => {

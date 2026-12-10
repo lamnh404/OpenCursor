@@ -16,6 +16,7 @@ import {
   KIRO_ENDPOINT_FALLBACK_STATUSES,
   resolveKiroModel,
 } from "../config/kiroConstants.js";
+import { buildKiroIdentityHeaders } from "../config/kiroClient.js";
 import { randomUUID as uuidv4 } from "node:crypto";
 import { refreshKiroToken } from "../services/tokenRefresh.js";
 import { SSE_DONE, SSE_HEADERS } from "../utils/sseConstants.js";
@@ -246,6 +247,7 @@ export class KiroExecutor extends BaseExecutor {
   buildHeaders(credentials: ProtocolCredentials, stream = true, url = "") {
     const headers: Record<string,string> = {
       ...this.config.headers,
+      ...buildKiroIdentityHeaders(credentials, "streaming"),
       "Amz-Sdk-Request": "attempt=1; max=3",
       "Amz-Sdk-Invocation-Id": uuidv4()
     };

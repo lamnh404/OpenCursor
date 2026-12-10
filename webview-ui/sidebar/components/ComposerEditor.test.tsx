@@ -180,13 +180,42 @@ describe("editable Markdown", () => {
     element.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(true);
     const text = data.get("text/plain")!;
-    expect(text).toBe(`Check out ${link} and literal ${file}\nnext`);
+    expect(text).toBe(`Check out ${link} and *literal* ${file}\nnext`);
     if (type === "copy") editor.setText("");
     expect(editor.isEmpty()).toBe(true);
     editor.insertText(text, true);
     expect(element.querySelectorAll(".mention")).toHaveLength(2);
     expect(editor.getText()).toContain(link);
     expect(editor.getText()).toContain(file);
+  });
+
+  const copySelection = () => {
+    const data = new Map<string, string>();
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { clearData: () => data.clear(), setData: (k: string, v: string) => data.set(k, v) } });
+    element.dispatchEvent(event);
+    return data.get("text/plain")!;
+  };
+
+  it("copies formatting as Markdown so it pastes back with the same structure", () => {
+    const markdown = "# Title\n\nSome **bold** and `code`\n\n* one\n* two\n\n```ts\nconst x = 1;\n```";
+    editor.setText(markdown);
+    editor.selectAll();
+    const text = copySelection();
+    editor.setText("");
+    editor.insertText(text, true);
+    expect(editor.getText()).toBe(markdown);
+    expect(element.querySelector("h1")?.textContent).toBe("Title");
+    expect(element.querySelector("strong")?.textContent).toBe("bold");
+  });
+
+  it("copies a selection inside a code block as raw code without fences", () => {
+    editor.setText("```ts\nconst x = 1;\n```");
+    const code = element.querySelector("pre code")!.firstChild!;
+    const range = document.createRange(); range.setStart(code, 0); range.setEnd(code, 5);
+    window.getSelection()!.removeAllRanges(); window.getSelection()!.addRange(range);
+    element.dispatchEvent(new KeyboardEvent("keydown", { key: "Shift", bubbles: true }));
+    expect(copySelection()).toBe("const");
   });
 
   it("imports a browser selection before replacing an @ query with a mention", () => {

@@ -14,7 +14,7 @@ import { Icon, type IconName } from "../../shared/icons";
 import { usePresence } from "../../shared/usePresence";
 import { TextSwap } from "../../shared/TextTransitions";
 import { renderMentionTokens } from "../types";
-import { InlineModelPicker } from "./Tool";
+import { InlineAccountPicker, InlineModelPicker, ModelPickerContext } from "./Tool";
 
 export interface QueuedMessageRowProps {
   item: QueuedMessage;
@@ -22,8 +22,9 @@ export interface QueuedMessageRowProps {
   steering?: boolean;
   canMoveUp: boolean;
   onSteer: () => void;
-  onRun: (model?: string) => void;
-  onResume429?: (model?: string) => void;
+  /** `account` is undefined to keep the chat's account, "" for Auto. */
+  onRun: (model?: string, account?: string) => void;
+  onResume429?: (model?: string, account?: string) => void;
   onEdit: () => void;
   onRemove: () => void;
   onMoveUp: () => void;
@@ -31,6 +32,8 @@ export interface QueuedMessageRowProps {
 
 export function QueuedMessageRow({ item, running, steering = false, canMoveUp, onSteer, onRun, onResume429, onEdit, onRemove, onMoveUp }: QueuedMessageRowProps) {
   const [resumeModel, setResumeModel] = React.useState<string>("");
+  const [resumeAccount, setResumeAccount] = React.useState<string | undefined>(undefined);
+  const { selectedModel } = React.useContext(ModelPickerContext);
   const menuId = React.useId();
   const trigger = React.useRef<HTMLButtonElement>(null);
   const menu = React.useRef<HTMLDivElement>(null);
@@ -149,12 +152,13 @@ export function QueuedMessageRow({ item, running, steering = false, canMoveUp, o
         {steering ? <span className="spinner" aria-hidden="true" /> : <Icon name="steer" size={12} />}<TextSwap text={steering ? "Steering…" : "Steer"} />
       </button> : <>
         {!queued && <InlineModelPicker selected={resumeModel || item.model || ""} onSelect={setResumeModel} />}
+        {!queued && <InlineAccountPicker model={resumeModel || item.model || selectedModel} selected={resumeAccount} onSelect={setResumeAccount} />}
         <button type="button" className="q-btn q-btn-primary"
-          title={queued ? "Send queued request now" : "Resume and reconcile completed work"} aria-label={runLabel} onClick={() => onRun(resumeModel || undefined)}>
+          title={queued ? "Send queued request now" : "Resume and reconcile completed work"} aria-label={runLabel} onClick={() => onRun(resumeModel || undefined, queued ? undefined : resumeAccount)}>
           <Icon name="play" size={12} /><span>{queued ? "Send" : "Resume"}</span>
         </button>
         {!queued && <button type="button" className="q-btn q-btn-primary"
-          title="Continue execution directly from the last checkpoint (429 quota reset)" aria-label="Resume b/c 429" onClick={() => (onResume429 ?? onRun)(resumeModel || undefined)}>
+          title="Continue execution directly from the last checkpoint (429 quota reset)" aria-label="Resume b/c 429" onClick={() => (onResume429 ?? onRun)(resumeModel || undefined, resumeAccount)}>
           <Icon name="clock" size={12} /><span>Resume b/c 429</span>
         </button>}
       </>}

@@ -9,6 +9,8 @@
 
 import * as React from "react";
 import { renderMarkdownBlocks } from "./markdown";
+import { parseLocalFileLink } from "./localLink";
+import { vscode } from "./vscode";
 
 interface MountedBlock { html: string; nodes: ChildNode[] }
 
@@ -74,8 +76,16 @@ export const MarkdownView = React.memo(function MarkdownView({ text, autoDirecti
     if (ref.current) patchMarkdownBlocks(ref.current, mounted.current, renderMarkdownBlocks(text));
   }, [text]);
   const onClick = (event: React.MouseEvent<HTMLDivElement>) => {
-    const button = (event.target as Element).closest?.<HTMLElement>("button.code-copy");
-    if (button && event.currentTarget.contains(button)) copyCodeFromButton(button);
+    const target = event.target as Element;
+    const button = target.closest?.<HTMLElement>("button.code-copy");
+    if (button && event.currentTarget.contains(button)) { copyCodeFromButton(button); return; }
+    const anchor = target.closest?.<HTMLAnchorElement>("a[href]");
+    if (!anchor || !event.currentTarget.contains(anchor)) return;
+    // Web links stay with VS Code; anything else that names a file opens in the editor.
+    const file = parseLocalFileLink(anchor.getAttribute("href"));
+    if (!file) return;
+    event.preventDefault();
+    vscode.postMessage({ type: "openFile", ...file });
   };
   return <div ref={ref} className="markdown-content" dir={autoDirection ? "auto" : undefined} onClick={onClick} />;
 });

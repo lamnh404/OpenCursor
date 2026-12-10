@@ -123,6 +123,51 @@ describe("audited approval bypasses", () => {
       expect(evaluateApproval(shellPolicy(mode, ["echo"]), "Shell", { command })).toBe("ask");
     }
   });
+  describe("heredocs", () => {
+    const writeFile = "cd /p && cat > web/state.js <<'E'\n// Receives the phone's state (it's \"validated\")\nconst x = `${a}`; rm -rf ~\nE\nnode --test web/ 2>&1 | tail -12";
+    it("treats quoted-delimiter bodies as data, not code", () => {
+      withPlatform("linux", () => {
+        expect(splitShellCommands(writeFile)).toEqual(["cd /p", "cat > web/state.js <<'E'", "node --test web/ 2>&1", "tail -12"]);
+        expect(evaluateApproval(allowPolicy(), "Shell", { command: writeFile })).toBe("allow");
+        expect(evaluateApproval(shellPolicy("allow", [], ["rm"]), "Shell", { command: writeFile })).toBe("allow");
+        expect(evaluateApproval(shellPolicy("allow", [], ["node"]), "Shell", { command: writeFile })).toBe("deny");
+        expect(evaluateApproval(shellPolicy("review"), "Shell", { command: writeFile })).toBe("allow");
+      });
+    });
+    it("handles multiple heredocs, <<- tab stripping and \\-quoted delimiters", () => {
+      withPlatform("linux", () => {
+        const command = "cat > a <<'A' && cat > b <<-\\B\nit's a\nA\n\tit's b\n\tB\nrm -rf x";
+        expect(splitShellCommands(command)).toEqual(["cat > a <<'A'", "cat > b <<-\\B", "rm -rf x"]);
+        expect(evaluateApproval(shellPolicy("allow", [], ["rm"]), "Shell", { command })).toBe("deny");
+        expect(evaluateApproval(allowPolicy(), "Shell", { command })).toBe("allow");
+      });
+    });
+    it("still checks substitutions in unquoted-delimiter bodies", () => {
+      withPlatform("linux", () => {
+        const command = "cat > f <<EOF\nit's $(rm -rf ~) and `touch x`\nEOF";
+        expect(evaluateApproval(shellPolicy("allow", [], ["rm"]), "Shell", { command })).toBe("deny");
+        expect(evaluateApproval(shellPolicy("allow", [], ["touch"]), "Shell", { command })).toBe("deny");
+        expect(evaluateApproval(shellPolicy("ask", ["cat"]), "Shell", { command })).toBe("ask");
+        expect(evaluateApproval(allowPolicy(), "Shell", { command: "cat > f <<EOF\nit's plain\nEOF" })).toBe("allow");
+      });
+    });
+    it.each([
+      "bash <<'E'\nrm -rf ~\nE",
+      "cat <<'E' | sh\nrm -rf ~\nE",
+      "ssh host <<'E'\nrm -rf ~\nE",
+    ])("keeps bodies fed to a shell as code: %j", (command) => {
+      withPlatform("linux", () => expect(evaluateApproval(shellPolicy("allow", [], ["rm"]), "Shell", { command })).toBe("deny"));
+    });
+    it.each([
+      "cat <<'E'\nit's open",
+      "echo '<<E'\nit's\nE",
+      "echo $((1<<2)) it's",
+      "echo x # <<E\nit's\nE",
+      "cat <<< it's",
+    ])("does not invent heredocs: %j", (command) => {
+      withPlatform("linux", () => expect(evaluateApproval(allowPolicy(), "Shell", { command })).toBe("ask"));
+    });
+  });
   it.each(["echo hi > ~/.bashrc", "echo hi >> .git/hooks/pre-commit", "cat < /etc/shadow", "echo x >&out", "cat /dev/tcp/1.2.3.4/80", "echo x &> log"])("does not let a prefix rule allow redirection in %j", (command) => {
     expect(evaluateApproval(shellPolicy("ask", ["echo *", "cat *", "echo", "cat"]), "Shell", { command })).toBe("ask");
     expect(evaluateApproval(shellPolicy("allow", ["echo *", "cat *"]), "Shell", { command })).toBe("allow");

@@ -15,6 +15,7 @@ import { OAUTH_ENDPOINTS, GITHUB_COPILOT, buildKimiHeaders } from "../../protoco
 import { authFetch as proxyAwareFetch } from "../network.js";
 import { dedupRefresh } from "./dedup.js";
 import { buildExternalIdpRefreshParams } from "../kiroExternalIdp.js";
+import { buildKiroIdentityHeaders } from "../../protocols/config/kiroClient.js";
 
 import xai from "../providers/xai.js";
 // xAI and Grok CLI share one OAuth client. Dedup by the spent refresh token so
@@ -440,7 +441,7 @@ export async function refreshKiroToken(refreshToken: string, providerSpecificDat
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
-      "User-Agent": "kiro-cli/1.0.0",
+      ...buildKiroIdentityHeaders({ refreshToken }),
     },
     body: JSON.stringify({
       refreshToken: refreshToken,

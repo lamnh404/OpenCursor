@@ -17,7 +17,8 @@ import { Icon, IconName } from "../../shared/icons";
 import { basename } from "../../shared/markdown";
 import { MarkdownView } from "../../shared/MarkdownView";
 import { vscode } from "../../shared/vscode";
-import type { ToolBlock, OutMessage, AssistantBlock, FileIconInfo, ModelDef } from "../types";
+import type { ToolBlock, OutMessage, AssistantBlock, FileIconInfo, ModelDef, OAuthAccountChoice } from "../types";
+import { oauthKindOfModel } from "../types";
 
 function post(msg: OutMessage) {
   vscode.postMessage(msg);
@@ -173,6 +174,9 @@ export interface ModelPickerContextValue {
   models: string[];
   modelList: ModelDef[];
   selectedModel: string;
+  /** Connected OAuth accounts and the active chat's pin ("" = Auto). */
+  oauthAccounts?: OAuthAccountChoice[];
+  oauthAccountId?: string;
 }
 
 export const ModelPickerContext = React.createContext<ModelPickerContextValue>({
@@ -180,6 +184,102 @@ export const ModelPickerContext = React.createContext<ModelPickerContextValue>({
   modelList: [],
   selectedModel: "",
 });
+
+/**
+ * Compact account selector for resuming after a quota limit. `selected` is
+ * undefined until the user picks, meaning "keep the chat's current account".
+ * Hidden unless `model`'s provider has at least two connected accounts.
+ */
+export function InlineAccountPicker({
+  model,
+  selected,
+  onSelect,
+}: {
+  model: string;
+  selected: string | undefined;
+  onSelect: (accountId: string) => void;
+}) {
+  const { oauthAccounts = [], oauthAccountId = "" } = React.useContext(ModelPickerContext);
+  const [open, setOpen] = React.useState(false);
+  const triggerRef = React.useRef<HTMLSpanElement>(null);
+  const pickerRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      const t = e.target as Node | null;
+      if (t && !triggerRef.current?.contains(t) && !pickerRef.current?.contains(t)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [open]);
+
+  const kind = oauthKindOfModel(model);
+  const choices = kind ? oauthAccounts.filter((a) => a.kind === kind) : [];
+  if (choices.length < 2) return null;
+  // A pin for another provider does not apply to this model, so it reads as Auto.
+  const effective = selected ?? oauthAccountId;
+  const current = choices.find((a) => a.id === effective);
+  const label = current ? current.label : "Auto";
+  const choose = (id: string) => { onSelect(id); setOpen(false); };
+
+  const rect = open ? triggerRef.current?.getBoundingClientRect() : undefined;
+  const pickerStyle: React.CSSProperties = rect
+    ? {
+        position: "fixed",
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - 248)),
+        ...(rect.top > 200 ? { bottom: window.innerHeight - rect.top + 6, top: "auto" } : { top: rect.bottom + 6, bottom: "auto" }),
+        width: 240,
+        zIndex: 9999,
+      }
+    : { position: "fixed", zIndex: 9999 };
+  const item = (id: string, name: string, detail?: string) => {
+    const active = current ? current.id === id : id === "";
+    return (
+      <div key={id || "auto"} className={"model-item" + (active ? " active" : "")} role="button" tabIndex={0}
+        aria-label={id ? `Use ${name}` : "Use Auto"} aria-pressed={active}
+        onClick={(e) => { e.stopPropagation(); choose(id); }}
+        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); choose(id); } }}>
+        <span className="model-item-name">{name}</span>
+        {detail && <span className="model-item-sum">{detail}</span>}
+        {active && <Icon name="check" className="model-item-check" />}
+      </div>
+    );
+  };
+
+  return (
+    <span
+      ref={triggerRef}
+      className="model-select resume-account-select"
+      role="button"
+      tabIndex={0}
+      aria-label={`Account to resume with: ${label}`}
+      aria-expanded={open}
+      title={current ? `Resume with ${current.label} only` : "Resume balanced across accounts"}
+      onClick={(e) => { e.stopPropagation(); setOpen((v) => !v); }}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); setOpen((v) => !v); }
+        else if (e.key === "Escape") setOpen(false);
+      }}
+    >
+      <span className="label">{label}</span>
+      <Icon name="chevD" className="cd" />
+      {open && createPortal(
+        <div ref={pickerRef} className="model-picker" data-state="open" role="dialog" aria-label="Account to resume with" style={pickerStyle} onClick={(e) => e.stopPropagation()}>
+          <div className="model-picker-view">
+            <div className="mp-body">
+              <div className="mp-group-label">Account</div>
+              {item("", "Auto", "balance across accounts")}
+              {choices.map((a) => item(a.id, a.label, a.disabled ? "disabled" : undefined))}
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </span>
+  );
+}
 
 /** Compact inline model+provider selector matching the composer's ModelPicker. */
 export function InlineModelPicker({
@@ -426,6 +526,13 @@ function SubagentCard({ block, onOpen, awaitingApproval }: { block: ToolBlock; o
           : "done";
   const canResume = !running && (statusKind === "cancelled" || statusKind === "error");
   const [resumeModel, setResumeModel] = React.useState<string>("");
+  // undefined = keep the subagent's current account; "" = Auto.
+  const [resumeAccount, setResumeAccount] = React.useState<string | undefined>(undefined);
+  const { modelList, selectedModel } = React.useContext(ModelPickerContext);
+  const requestedModel = String(i.model || "");
+  const cardModelId = resumeModel
+    || (requestedModel && modelList.find((m) => m.id === requestedModel || (m.modelId || m.id.replace(/^.*::/, "")) === requestedModel)?.id)
+    || selectedModel;
 
   return (
     <div className={"subagent-card" + (awaitingApproval ? " needs-approval" : "")} data-call-id={block.callId} onClick={() => onOpen?.(block.callId)} role="button" tabIndex={0} title="Open subagent"
@@ -441,6 +548,7 @@ function SubagentCard({ block, onOpen, awaitingApproval }: { block: ToolBlock; o
           {canResume && (
             <>
               <InlineModelPicker selected={resumeModel || String(i.model || "")} onSelect={setResumeModel} />
+              <InlineAccountPicker model={cardModelId} selected={resumeAccount} onSelect={setResumeAccount} />
               <button
                 type="button"
                 className="sub-resume-btn"
@@ -452,6 +560,7 @@ function SubagentCard({ block, onOpen, awaitingApproval }: { block: ToolBlock; o
                     type: "resumeCheckpoint",
                     callId: block.callId,
                     ...(resumeModel ? { model: resumeModel } : {}),
+                    ...(resumeAccount !== undefined ? { account: resumeAccount } : {}),
                   });
                 }}
               >

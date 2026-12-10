@@ -5,14 +5,14 @@ import { ANTIGRAVITY_IDE_USER_AGENT, ANTIGRAVITY_IDE_VERSION, mergeAnthropicBeta
 // Pinned to 9router v0.5.111 provider identities.
 describe("provider registry identity (9router v0.5.111)", () => {
   it("uses the upstream Codex CLI identity", () => {
-    expect(PROVIDERS.codex.cliVersion).toBe("0.159.0");
-    expect(PROVIDERS.codex.headers).toMatchObject({ originator: "codex_cli_rs", "User-Agent": "codex_cli_rs/0.159.0", version: "0.159.0" });
+    expect(PROVIDERS.codex.cliVersion).toBe("0.167.1");
+    expect(PROVIDERS.codex.headers).toMatchObject({ originator: "codex_cli_rs", "User-Agent": "codex_cli_rs/0.167.1", version: "0.167.1" });
     expect(PROVIDER_OAUTH.codex.refreshLeadMs).toBe(600000);
   });
 
-  it("uses the Antigravity Hub 2.24.0 fingerprint", () => {
-    expect(ANTIGRAVITY_IDE_VERSION).toBe("2.24.0");
-    expect(ANTIGRAVITY_IDE_USER_AGENT).toBe("antigravity/hub/2.24.0 darwin/arm64");
+  it("uses the Antigravity Hub 2.33.0 fingerprint", () => {
+    expect(ANTIGRAVITY_IDE_VERSION).toBe("2.33.0");
+    expect(ANTIGRAVITY_IDE_USER_AGENT).toBe("antigravity/hub/2.33.0 darwin/arm64");
     expect(PROVIDERS.antigravity.headers?.["User-Agent"]).toBe(ANTIGRAVITY_IDE_USER_AGENT);
     expect(PROVIDER_OAUTH.antigravity.loadCodeAssistUserAgent).toBe(ANTIGRAVITY_IDE_USER_AGENT);
   });

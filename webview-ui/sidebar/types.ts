@@ -116,21 +116,29 @@ export type HistoryPanelSide = "left" | "right";
 export type UiPrefs = { chatTextSize: string; motion?: "full" | "system" | "reduced"; submitWithCtrlEnter: boolean; maxTabCount: number; completionSound: boolean; perTabDrafts: boolean; historyPanelSide?: HistoryPanelSide };
 /** A subagent team as shown in the composer's Project-mode picker. */
 export type TeamInfo = { id: string; name: string; description: string; members: string[] };
+/** A connected OAuth account a chat can be pinned to. Ids are "<kind>:<native id>". */
+export type OAuthAccountChoice = { id: string; kind: string; label: string; disabled?: boolean };
+
+/** OAuth kind of a picker id such as "__oauth__:claude-code::claude-opus-5-5". */
+export function oauthKindOfModel(modelId: string): string | undefined {
+  return /^__oauth__:([^:]+)::/.exec(modelId)?.[1];
+}
 export type InMessage =
-  | { type: "initialState"; mode: Mode; selectedModel: string; activeId?: string; turns: Turn[]; personas: PersonaInfo[]; activePersonaId: string; hasProviders: boolean; teams?: TeamInfo[]; activeTeamIds?: string[]; refineModel?: string; runningConvIds?: string[]; pausedConvIds?: [string, "pending" | "paused"][]; uiPrefs?: UiPrefs; usedTokens?: number; workspaceState?: ChatWorkspaceState; workspaceRoot?: string; approvalPolicy?: ApprovalPolicy; allowModelOutputEdits?: boolean }
+  | { type: "initialState"; mode: Mode; selectedModel: string; oauthAccountId?: string; oauthAccounts?: OAuthAccountChoice[]; activeId?: string; turns: Turn[]; personas: PersonaInfo[]; activePersonaId: string; hasProviders: boolean; teams?: TeamInfo[]; activeTeamIds?: string[]; refineModel?: string; runningConvIds?: string[]; pausedConvIds?: [string, "pending" | "paused"][]; uiPrefs?: UiPrefs; usedTokens?: number; workspaceState?: ChatWorkspaceState; workspaceRoot?: string; approvalPolicy?: ApprovalPolicy; allowModelOutputEdits?: boolean }
   | { type: "workflowState"; queues: Record<string, QueuedMessage[]>; steeringQueues?: Record<string, QueuedMessage[]>; goals: Record<string, ConversationGoal> }
   | { type: "queueSteeringResult"; convId: string; requestId: string; accepted: boolean }
   | { type: "requestAccepted"; requestId: string; convId: string; created: boolean }
   | { type: "steeringAccepted"; convId: string }
   | { type: "queueDraft"; convId: string; draft: { text: string; attachments: Attachment[] } }
   | { type: "conversationSearchResults"; requestId: number; list: ConversationSummary[] }
-  | { type: "configState"; personas: PersonaInfo[]; activePersonaId: string; hasProviders: boolean; teams?: TeamInfo[]; activeTeamIds?: string[]; refineModel?: string; uiPrefs?: UiPrefs; approvalPolicy?: ApprovalPolicy }
+  | { type: "configState"; personas: PersonaInfo[]; activePersonaId: string; hasProviders: boolean; teams?: TeamInfo[]; activeTeamIds?: string[]; refineModel?: string; oauthAccounts?: OAuthAccountChoice[]; uiPrefs?: UiPrefs; approvalPolicy?: ApprovalPolicy }
   | { type: "promptRefined"; requestId: string; text?: string; error?: string }
   | { type: "modelsFetched"; models: string[]; modelList?: ModelDef[] }
   | { type: "modelSelected"; model: string }
+  | { type: "accountSelected"; convId: string; accountId: string }
   | { type: "runPause"; convId: string; state: "off" | "pending" | "paused" }
   | { type: "conversations"; list: ConversationSummary[]; activeId?: string; runningConvIds?: string[] }
-  | { type: "loadConversation"; activeId?: string; turns: Turn[]; personaId?: string; selectedModel?: string; mode?: Mode; usedTokens?: number; running?: boolean; workspaceRoot?: string; allowModelOutputEdits?: boolean }
+  | { type: "loadConversation"; activeId?: string; turns: Turn[]; personaId?: string; selectedModel?: string; mode?: Mode; oauthAccountId?: string; usedTokens?: number; running?: boolean; workspaceRoot?: string; allowModelOutputEdits?: boolean }
   | { type: "modelOutputEdited"; convId: string; turns: Turn[] }
   | { type: "error"; convId?: string; message: string }
   | { type: "attachmentsPicked"; attachments: Attachment[] }
@@ -169,9 +177,9 @@ export interface ApprovalRequestInfo {
 // webview -> extension
 export type OutMessage =
   | { type: "ready" }
-  | { type: "sendMessage"; convId?: string | null; text: string; attachments?: Attachment[]; fromIndex?: number; model?: string; mode?: Mode; revertFiles?: boolean; requestId?: string }
+  | { type: "sendMessage"; convId?: string | null; text: string; attachments?: Attachment[]; fromIndex?: number; model?: string; mode?: Mode; revertFiles?: boolean; requestId?: string; oauthAccountId?: string }
   | { type: "updateChatWorkspace"; state: Partial<ChatWorkspaceState> }
-  | { type: "queueAction"; convId: string; id: string; action: "remove" | "run" | "resume429" | "steer" | "up" | "down" | "edit"; model?: string }
+  | { type: "queueAction"; convId: string; id: string; action: "remove" | "run" | "resume429" | "steer" | "up" | "down" | "edit"; model?: string; account?: string }
   | { type: "steerMessage"; convId: string; text: string }
   | { type: "forkConversation"; id: string }
   | { type: "archiveConversation"; id: string; archived: boolean }
@@ -182,8 +190,8 @@ export type OutMessage =
   | { type: "startReview"; target: ReviewTarget }
   | { type: "createWorktreeConversation"; title?: string }
   | { type: "continueRun"; always?: boolean }
-  | { type: "resumeQuotaWait"; convId?: string; callId?: string; model?: string }
-  | { type: "resumeCheckpoint"; convId?: string; callId?: string; model?: string }
+  | { type: "resumeQuotaWait"; convId?: string; callId?: string; model?: string; account?: string }
+  | { type: "resumeCheckpoint"; convId?: string; callId?: string; model?: string; account?: string }
   | { type: "resolveCompaction"; convId?: string; callId?: string; action: "retry" | "trim"; model?: string; thinkingLevel?: string }
   | { type: "revertToMessage"; index: number; revertFiles?: boolean }
   | { type: "browseAttachments" }
@@ -209,6 +217,7 @@ export type OutMessage =
   | { type: "cancelRefine" }
   | { type: "fetchModels" }
   | { type: "selectModel"; model: string; convId?: string }
+  | { type: "selectAccount"; accountId: string; convId?: string }
   | { type: "saveModelOptions"; modelId: string; options: ModelOption[] }
   | { type: "resetModelOptions"; modelId: string }
   | { type: "searchFiles"; query: string; requestId: number }

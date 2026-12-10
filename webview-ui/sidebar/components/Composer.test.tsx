@@ -745,3 +745,30 @@ it("shows refine errors, disables refine on an empty draft, and cancels in fligh
   expect(container.querySelector('.refine-error')?.textContent).toContain("Refine failed: No provider.");
   expect(editor().textContent).toBe("make it faster");
 });
+
+it("offers the chat model provider's accounts and pins the chat to the chosen one", () => {
+  const accounts = [
+    { id: "claude-code:a", kind: "claude-code", label: "work@example.com" },
+    { id: "claude-code:b", kind: "claude-code", label: "personal@example.com" },
+    { id: "codex:c", kind: "codex", label: "codex@example.com" },
+  ];
+  const choose = vi.fn();
+  const claude = "__oauth__:claude-code::claude-opus-5-5";
+  act(() => root.render(<Composer {...props} selectedModel={claude} oauthAccounts={accounts} oauthAccountId="" onSelectAccount={choose} />));
+  const chip = container.querySelector<HTMLButtonElement>(".account-chip")!;
+  expect(chip.getAttribute("aria-label")).toBe("Account: Auto");
+  act(() => chip.click());
+  const picker = document.querySelector('[role="dialog"][aria-label="Account for this chat"]')!;
+  expect([...picker.querySelectorAll(".model-item-name")].map((n) => n.textContent)).toEqual(["Auto", "work@example.com", "personal@example.com"]);
+  act(() => picker.querySelector<HTMLElement>('[aria-label="Use personal@example.com"]')!.click());
+  expect(choose).toHaveBeenCalledWith("claude-code:b");
+
+  act(() => root.render(<Composer {...props} selectedModel={claude} oauthAccounts={accounts} oauthAccountId="claude-code:gone" onSelectAccount={choose} />));
+  expect(container.querySelector(".account-chip")?.getAttribute("aria-label")).toBe("Account: Disconnected account");
+
+  // One account, or a non-account model: nothing to choose.
+  act(() => root.render(<Composer {...props} selectedModel="__oauth__:codex::gpt-6-sol" oauthAccounts={accounts} onSelectAccount={choose} />));
+  expect(container.querySelector(".account-chip")).toBeNull();
+  act(() => root.render(<Composer {...props} selectedModel="api::model" oauthAccounts={accounts} onSelectAccount={choose} />));
+  expect(container.querySelector(".account-chip")).toBeNull();
+});

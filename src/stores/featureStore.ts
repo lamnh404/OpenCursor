@@ -317,6 +317,8 @@ export interface FeatureConfig {
 	activeTeamIds: string[];
 	/** Default model for subagents launched via the task tool ("" = inherit chat model). */
 	subagentModel: string;
+	/** Ignore `subagentModel` and per-subagent models; the agent picks each Task's model from the enabled models. */
+	agentChoosesSubagentModel?: boolean;
 	/** Migration marker so existing installs upgrade to the optimized subagent default model. */
 	subagentModelsV2?: boolean;
 	/** Judge model used by Auto mode to pick a model for each task ("" = first enabled). */

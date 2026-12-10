@@ -99,6 +99,28 @@ it("lists dated snapshots and restores one after confirmation", () => {
   expect(container.querySelector(".tc-status")?.textContent).toContain("Enabled 1 model it uses: m1");
 });
 
+it("lets the agent choose subagent models, disabling the configured ones without erasing them", () => {
+  const toggle = container.querySelector<HTMLInputElement>('[aria-label="Let the agent choose subagent models"]')!;
+  expect(toggle.checked).toBe(false);
+  expect(rows()[0].querySelector(".c-model")?.textContent).toBe(preset.model);
+  click(toggle);
+  expect(save).toHaveBeenLastCalledWith({ agentChoosesSubagentModel: true });
+  expect(toggle.checked).toBe(true);
+  // The default model control is disabled and every subagent shows the agent decides.
+  expect(container.querySelector<HTMLFieldSetElement>(".row.is-overridden fieldset")?.disabled).toBe(true);
+  expect(rows().map((row) => row.querySelector(".c-model")?.textContent)).toEqual(["agent chooses", "agent chooses"]);
+  click(rows()[0].querySelector('[title="Edit subagent"]'));
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.querySelector<HTMLFieldSetElement>(".fc-field.is-overridden fieldset")?.disabled).toBe(true);
+  expect(dialog.textContent).toContain("Not used while the agent chooses subagent models");
+  click([...dialog.querySelectorAll("button")].find((b) => b.textContent === "Cancel")!);
+  // Turning it off restores the configured models, which were never changed.
+  click(toggle);
+  expect(save).toHaveBeenLastCalledWith({ agentChoosesSubagentModel: false });
+  expect(rows()[0].querySelector(".c-model")?.textContent).toBe(preset.model);
+  expect(save.mock.calls.some(([patch]) => "subagents" in patch || "subagentModel" in patch)).toBe(false);
+});
+
 it("still deletes custom agents and removes only their team membership", () => {
   click(rows()[1].querySelector('[title="Delete subagent"]'));
   const dialog = document.querySelector('[role="dialog"]')!;

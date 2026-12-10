@@ -20,6 +20,9 @@ export type CompactionDecision =
 	| { action: "retry"; model?: string; thinkingLevel?: string }
 	| { action: "trim" };
 
+/** A user's "Resume now" on a quota wait, optionally switching model and/or OAuth account. */
+export type QuotaWake = { action: "manual"; model?: string; account?: string };
+
 /** Every input needed to drive a single {@link runAgent} run. */
 export interface RunAgentOptions {
 	workspaceRoot?: string;
@@ -64,6 +67,8 @@ export interface RunAgentOptions {
 	anthropic?: boolean;
 	/** OAuth account provider (Claude Code / Codex) for this run. */
 	oauthKind?: OAuthKind;
+	/** Chat pinned to one OAuth account of `oauthKind`; ignored for other providers. */
+	oauthAccountId?: string;
 	systemPromptOverride?: string;
 	extraInstructions?: string;
 	enableFileReading: boolean;
@@ -93,6 +98,11 @@ export interface RunAgentOptions {
 	activeTeamIds?: string[];
 	/** Default model for subagents ("" = inherit this run's model). */
 	subagentModel?: string;
+	/**
+	 * The agent picks each subagent's model from `availableModels` (else the chat
+	 * model); configured subagent models are ignored.
+	 */
+	agentChoosesSubagentModel?: boolean;
 	/** Model ids selectable for this run's provider; a Task model outside this list is ignored. */
 	availableModels?: string[];
 	/** Resolve options and provider routing for a different child/summary/resumed model. */
@@ -104,7 +114,8 @@ export interface RunAgentOptions {
 	/** Ask the user clarifying questions via the chat UI (ask_question tool). */
 	askUser?: (callId: string, header: string | undefined, questions: AskQuestionItem[], signal?: AbortSignal) => Promise<Record<string, string[]>>;
 	/** Pause in-place on 429 quota exhaustion until `resumeAt` or manual user resume (optionally switching model). */
-	waitForQuotaReset?: (resumeAt: number, signal: AbortSignal, callId?: string) => Promise<"timer" | "manual" | { action: "manual"; model?: string }>;
+	/** A manual wake may switch model and/or OAuth account (`account: ""` = Auto, balanced). */
+	waitForQuotaReset?: (resumeAt: number, signal: AbortSignal, callId?: string) => Promise<"timer" | "manual" | QuotaWake>;
 	/** Pause after a failed context summary until the user retries or accepts trimming. Absent = trim immediately. */
 	waitForCompactionDecision?: (signal: AbortSignal, callId?: string) => Promise<CompactionDecision>;
 	/**

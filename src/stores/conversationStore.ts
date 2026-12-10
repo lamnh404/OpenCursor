@@ -35,6 +35,8 @@ export interface Conversation {
   model?: string;
   /** Selected agent mode for this conversation tab. */
   mode?: Mode;
+  /** OAuth account ("<kind>:<id>") this chat is pinned to; undefined balances across accounts. */
+  oauthAccountId?: string;
   /** Tokens consumed by the last run (drives the composer context ring). */
   usedTokens?: number;
   archivedAt?: number;
@@ -142,7 +144,7 @@ type StoreState = {
 // A single synchronous view per workspace prevents competing live sessions from
 // losing each other's changes while VS Code asynchronously flushes its Memento.
 const sharedStates = new WeakMap<vscode.Memento, StoreState>();
-type ConversationPatch = Partial<Pick<Conversation, "steps" | "contextState" | "turns" | "title" | "personaId" | "model" | "mode" | "usedTokens" | "archivedAt" | "pinnedAt" | "goal" | "queue" | "reviewTarget" | "runEvents" | "steeringQueue" | "steering" | "workspaceRoot" | "allowModelOutputEdits">>;
+type ConversationPatch = Partial<Pick<Conversation, "steps" | "contextState" | "turns" | "title" | "personaId" | "model" | "mode" | "oauthAccountId" | "usedTokens" | "archivedAt" | "pinnedAt" | "goal" | "queue" | "reviewTarget" | "runEvents" | "steeringQueue" | "steering" | "workspaceRoot" | "allowModelOutputEdits">>;
 const BODY_KEYS = ["turns", "steps", "contextState", "runEvents"] as const;
 type StoredConversation = Conversation & { bodyInFile?: true; openRun?: true };
 

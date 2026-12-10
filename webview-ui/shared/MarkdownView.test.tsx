@@ -9,8 +9,16 @@
 
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { copyCodeFromButton, patchMarkdownBlocks } from "./MarkdownView";
+import * as React from "react";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+vi.mock("./vscode", () => ({ vscode: { postMessage: vi.fn(), getState: vi.fn(), setState: vi.fn() } }));
+import { vscode } from "./vscode";
+import { copyCodeFromButton, MarkdownView, patchMarkdownBlocks } from "./MarkdownView";
 import { renderMarkdownBlocks } from "./markdown";
+import { parseLocalFileLink } from "./localLink";
+
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: HTMLDivElement;
 beforeEach(() => {
@@ -18,7 +26,7 @@ beforeEach(() => {
   root = document.createElement("div");
   document.body.append(root);
 });
-afterEach(() => { root.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { root.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.mocked(vscode.postMessage).mockClear(); });
 
 const mountCode = (source: string) => {
   patchMarkdownBlocks(root, [], renderMarkdownBlocks(source));
@@ -62,4 +70,53 @@ it("reports a failure instead of claiming the copy worked", async () => {
   copyCodeFromButton(button);
   await vi.advanceTimersByTimeAsync(0);
   expect(button.textContent).toBe("Failed");
+});
+
+it.each([
+  ["/Users/liam/code/OpenCursor/note.js", { path: "/Users/liam/code/OpenCursor/note.js" }],
+  ["/tmp/h752b/inventory.txt", { path: "/tmp/h752b/inventory.txt" }],
+  ["src/app.ts", { path: "src/app.ts" }],
+  ["./src/app.ts", { path: "./src/app.ts" }],
+  ["src/app.ts:12", { path: "src/app.ts", startLine: 12 }],
+  ["src/app.ts:12:5", { path: "src/app.ts", startLine: 12 }],
+  ["src/app.ts:12-20", { path: "src/app.ts", startLine: 12, endLine: 20 }],
+  ["src/app.ts#L12", { path: "src/app.ts", startLine: 12 }],
+  ["src/app.ts#L12-L20", { path: "src/app.ts", startLine: 12, endLine: 20 }],
+  ["/Users/liam/my%20notes/a.md", { path: "/Users/liam/my notes/a.md" }],
+  ["file:///Users/liam/a.js", { path: "/Users/liam/a.js" }],
+  ["file:///C:/Users/liam/a.js", { path: "C:/Users/liam/a.js" }],
+  ["C:\\Users\\liam\\a.js", { path: "C:\\Users\\liam\\a.js" }],
+])("treats %s as a local file link", (href, expected) => {
+  expect(parseLocalFileLink(href)).toEqual(expected);
+});
+
+it.each(["https://example.com/a.js", "http://x.io", "mailto:me@example.com", "#heading", "", "//server/share/a.js", "\\\\server\\share", "vscode://x/y", "javascript:alert(1)", "command:workbench.action.reload"])("leaves %j alone", (href) => {
+  expect(parseLocalFileLink(href)).toBeUndefined();
+});
+
+async function mountView(text: string) {
+  const host = document.createElement("div");
+  root.append(host);
+  await act(async () => { createRoot(host).render(React.createElement(MarkdownView, { text })); });
+  return host;
+}
+
+it("opens a clicked local file link in the editor instead of navigating", async () => {
+  const host = await mountView("Here it is: [note.js](/Users/liam/code/OpenCursor/note.js) and [line](src/a.ts:7)");
+  const [first, second] = Array.from(host.querySelectorAll("a"));
+  expect(first.getAttribute("href")).toBe("/Users/liam/code/OpenCursor/note.js");
+  const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+  first.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(true);
+  expect(vscode.postMessage).toHaveBeenCalledWith({ type: "openFile", path: "/Users/liam/code/OpenCursor/note.js" });
+  second.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "openFile", path: "src/a.ts", startLine: 7 });
+});
+
+it("does not intercept web links", async () => {
+  const host = await mountView("[docs](https://example.com/docs)");
+  const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+  host.querySelector("a")!.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(false);
+  expect(vscode.postMessage).not.toHaveBeenCalled();
 });

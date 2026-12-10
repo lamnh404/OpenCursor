@@ -53,6 +53,8 @@ export interface StreamChatOpts {
   anthropic?: boolean;
   /** OAuth account provider (Claude Code / Codex) — overrides apiBaseUrl/apiKey. */
   oauthKind?: OAuthKind;
+  /** Pin OAuth requests to one connected account of `oauthKind`. */
+  oauthAccountId?: string;
   /** Stable conversation/run key for provider prompt-cache routing. */
   promptCacheKey?: string;
   signal: AbortSignal;

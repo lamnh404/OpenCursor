@@ -31,7 +31,7 @@ vi.mock("../agent/oauth", () => ({ isConnected: vi.fn(() => true), OAUTH_LABEL: 
 vi.mock("../stores/usageStore", () => ({ recordUsage: vi.fn() }));
 vi.mock("../integrations/hooksRunner", () => ({ runHooks: vi.fn(), runBlockingHooks: vi.fn(async () => undefined) }));
 vi.mock("../context/workspaceUtils", () => ({ getWorkspaceRoot: () => "/workspace", findWorkspaceRoot: () => "/workspace", safePath: (p: string) => p, withWorkspaceRoot: (_root: string | undefined, work: () => unknown) => work() }));
-vi.mock("../agent/personas", () => ({}));
+vi.mock("../agent/personas", () => ({ allPersonas: () => [] }));
 vi.mock("../stores/pendingChanges", () => ({ pendingChanges: { rejectAll: vi.fn(), list: vi.fn(() => []), snapshots: vi.fn(() => []), get: vi.fn(), has: vi.fn(() => false) }, computeHunks: vi.fn(() => []) }));
 vi.mock("./fileIcons", () => ({}));
 vi.mock("../context/mentions", () => ({ resolveMentions: vi.fn() }));
@@ -922,6 +922,31 @@ describe("host-owned transcripts and model output edits", () => {
     delete (vscode as any).window.activeTextEditor; delete (vscode as any).workspace;
   });
 
+  it("delivers queued mentions on ready without waiting for model listing", async () => {
+    const { host } = await fixture();
+    let onMessage!: (data: any) => Promise<void>;
+    const webview = { options: {}, html: "", postMessage: vi.fn(), onDidReceiveMessage: (fn: any) => { onMessage = fn; } };
+    (vscode as any).workspace = {
+      onDidChangeConfiguration: () => ({ dispose() {} }),
+      getConfiguration: () => ({ get: (_key: string, fallback?: unknown) => fallback }),
+    };
+    (vscode as any).Uri = { joinPath: () => ({}) };
+    host.context.extensionUri = {};
+    (pendingChanges as any).onChange = () => () => {};
+    host.featureStore.onDidChange = () => ({ dispose() {} });
+    (oauth as any).onOAuthStatus = () => ({ dispose() {} });
+    host._getHtmlForWebview = () => "";
+    host._oauthAccountChoices = () => [];
+    host._handleFetchModels = vi.fn(() => new Promise<void>(() => {}));
+    vi.mocked(vscode.commands.executeCommand).mockResolvedValue(undefined);
+    host.resolveWebviewView({ webview, onDidDispose: () => {} }, {}, {});
+    host._pendingMentions.push({ kind: "file", path: "a.ts", name: "a.ts" });
+    void onMessage({ type: "ready" });
+    await vi.waitFor(() => expect(webview.postMessage).toHaveBeenCalledWith({ type: "insertMention", mention: { kind: "file", path: "a.ts", name: "a.ts" } }));
+    expect(host._webviewReady).toBe(true);
+    delete (vscode as any).workspace; delete (vscode as any).Uri; delete (pendingChanges as any).onChange; delete (oauth as any).onOAuthStatus;
+  });
+
   it("adds Explorer files and folders as mentions, skipping non-file and missing resources", async () => {
     const { host } = await fixture();
     host._webviewReady = true;
@@ -949,6 +974,31 @@ describe("host-owned transcripts and model output edits", () => {
     const wait = host._waitForQuotaReset(s, Date.now() + 3_600_000, s.abort.signal);
     host._resumeQuotaWait(a.id);
     await expect(wait).resolves.toBe("manual");
+  });
+
+  it("resumes a quota wait on the chosen account and saves it as the chat's pin, or clears it for Auto", async () => {
+    const { host, a } = await fixture();
+    const s = session();
+    host._sessions.set(a.id, s);
+    host._activeId = a.id;
+    host._view = { webview: { postMessage: vi.fn() } };
+    const wait = host._waitForQuotaReset(s, Date.now() + 3_600_000, s.abort.signal);
+    await host._resumeQuotaWait(a.id, { account: "claude-code:spare" });
+    await expect(wait).resolves.toEqual({ action: "manual", account: "claude-code:spare" });
+    expect(host._store.getMetadata(a.id).oauthAccountId).toBe("claude-code:spare");
+    expect(host._view.webview.postMessage).toHaveBeenCalledWith({ type: "accountSelected", convId: a.id, accountId: "claude-code:spare" });
+
+    const again = host._waitForQuotaReset(s, Date.now() + 3_600_000, s.abort.signal);
+    await host._resumeQuotaWait(a.id, { account: "" });
+    await expect(again).resolves.toEqual({ action: "manual", account: "" });
+    expect(host._store.getMetadata(a.id).oauthAccountId).toBeUndefined();
+
+    // A subagent card's choice wakes only that child and leaves the chat's pin alone.
+    await host._store.update(a.id, { oauthAccountId: "claude-code:work" });
+    const child = host._waitForQuotaReset(s, Date.now() + 3_600_000, s.abort.signal, "task-1");
+    await host._resumeQuotaWait(a.id, { callId: "task-1", account: "claude-code:spare" });
+    await expect(child).resolves.toEqual({ action: "manual", account: "claude-code:spare" });
+    expect(host._store.getMetadata(a.id).oauthAccountId).toBe("claude-code:work");
   });
 
   it("routes a compaction decision only to the paused run it targets", async () => {

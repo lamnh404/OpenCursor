@@ -22,7 +22,8 @@ import "./composer-editor.css";
 import { ComposerEditor, type ComposerCodeBlock } from "./ComposerEditor";
 import { CodeLanguagePicker } from "./CodeLanguagePicker";
 import { getCodeLanguage } from "../../shared/codeLanguages";
-import type { ApprovalPolicy, Attachment, FileIconInfo, MentionCategory, MentionItem, Mode, ModelDef, ModelOption, OutMessage, PersonaInfo, TeamInfo } from "../types";
+import type { ApprovalPolicy, Attachment, FileIconInfo, MentionCategory, MentionItem, Mode, ModelDef, ModelOption, OAuthAccountChoice, OutMessage, PersonaInfo, TeamInfo } from "../types";
+import { oauthKindOfModel } from "../types";
 
 /** Top-level @ menu categories. */
 const MENTION_CATEGORIES: { id: MentionCategory; label: string; icon: IconName; leaf?: boolean }[] = [
@@ -1019,6 +1020,93 @@ function RefineControl({
   );
 }
 
+/**
+ * Pins the chat to one connected account of the chat model's OAuth provider.
+ * Hidden unless that provider has at least two connected accounts.
+ */
+export function AccountPicker({
+  accounts,
+  chatModel,
+  selected,
+  onSelect,
+}: {
+  accounts: OAuthAccountChoice[];
+  chatModel: string;
+  selected: string;
+  onSelect: (accountId: string) => void;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const { present, exiting } = usePresence(open);
+  useOutsideClose(open, () => setOpen(false));
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
+  const pickerRef = React.useRef<HTMLDivElement>(null);
+  const kind = oauthKindOfModel(chatModel);
+  const choices = kind ? accounts.filter((a) => a.kind === kind) : [];
+  const { style, maxH, side } = useAnchoredMenu(open, triggerRef, pickerRef, [choices.length]);
+  // A pin for another provider's account does not apply to this model.
+  const pinned = choices.find((a) => a.id === selected);
+  const missing = !!selected && selected.startsWith(`${kind}:`) && !pinned;
+  if (!kind || (choices.length < 2 && !pinned && !missing)) return null;
+  const label = pinned ? pinned.label : missing ? "Disconnected account" : "Auto";
+  const pick = (id: string) => {
+    if (!open) return;
+    onSelect(id);
+    setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  };
+
+  return (
+    <span className="account-control">
+      <button
+        ref={triggerRef}
+        type="button"
+        className={"account-chip" + (pinned ? " set" : "") + (missing || pinned?.disabled ? " warn" : "")}
+        title={pinned ? `Requests in this chat use ${pinned.label} only` : missing ? "The account pinned to this chat is no longer connected" : "Requests are balanced across connected accounts"}
+        aria-label={`Account: ${label}`}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}
+        onKeyDown={(e) => { if (e.key === "Escape" && open) { e.preventDefault(); e.stopPropagation(); setOpen(false); } }}
+      >
+        <span className="account-chip-label">{label}</span>
+        <Icon name="chevD" className="cd" size={10} />
+      </button>
+      {present && createPortal(
+        <div ref={pickerRef} className="model-picker account-picker" role="dialog" aria-label="Account for this chat"
+          data-state={exiting ? "closing" : "open"} data-side={side} inert={exiting || undefined} aria-hidden={exiting || undefined}
+          style={{ ...style, "--mp-max-h": `${maxH}px`, pointerEvents: exiting ? "none" : undefined } as React.CSSProperties}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            event.preventDefault(); event.stopPropagation(); setOpen(false); triggerRef.current?.focus({ preventScroll: true });
+          }}>
+          <div className="model-picker-view">
+            <div className="mp-body">
+              <div className="mp-group-label">Account for this chat</div>
+              <div className={"model-item" + (!pinned && !missing ? " active" : "")} role="button" tabIndex={0} aria-pressed={!pinned && !missing}
+                onKeyDown={(event) => activateFromKeyboard(event, () => pick(""))} onClick={() => pick("")}>
+                <span className="model-item-name">Auto</span>
+                <span className="model-item-sum">balance across accounts</span>
+                {!pinned && !missing && <Icon name="check" className="model-item-check" />}
+              </div>
+              {choices.map((a) => (
+                <div key={a.id} className={"model-item" + (a.id === selected ? " active" : "")} role="button" tabIndex={0}
+                  aria-label={`Use ${a.label}`} aria-pressed={a.id === selected}
+                  onKeyDown={(event) => activateFromKeyboard(event, () => pick(a.id))} onClick={() => pick(a.id)}>
+                  <span className="model-item-name">{a.label}</span>
+                  {a.disabled && <span className="model-item-sum">disabled</span>}
+                  {a.id === selected && <Icon name="check" className="model-item-check" />}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </span>
+  );
+}
+
 export type ComposerDraft = { text: string; attachments: Attachment[] };
 
 export function Composer({
@@ -1028,6 +1116,9 @@ export function Composer({
   modelList,
   selectedModel,
   onSelectModel,
+  oauthAccounts,
+  oauthAccountId = "",
+  onSelectAccount,
   onSaveModelOptions,
   onResetModelOptions,
   refineModel = "",
@@ -1073,6 +1164,11 @@ export function Composer({
   modelList: ModelDef[];
   selectedModel: string;
   onSelectModel: (m: string) => void;
+  /** Connected OAuth accounts; the selector appears when the chat model's provider has 2+. */
+  oauthAccounts?: OAuthAccountChoice[];
+  /** Account this chat is pinned to ("" = Auto, balanced). */
+  oauthAccountId?: string;
+  onSelectAccount?: (accountId: string) => void;
   onSaveModelOptions: (modelId: string, options: ModelOption[]) => void;
   onResetModelOptions: (modelId: string) => void;
   /** Model the Refine button uses ("" = the chat's selected model). */
@@ -1948,6 +2044,9 @@ export function Composer({
               return <ContextRing used={usedTokens ?? 0} total={contextWindowFor(modelList, selectedModel)} />;
             })()}
             <ModelPicker models={models} modelList={modelList} selected={selectedModel} onSelect={onSelectModel} onSaveOptions={onSaveModelOptions} onResetOptions={onResetModelOptions} />
+            {!editing && onSelectAccount && (
+              <AccountPicker accounts={oauthAccounts ?? []} chatModel={selectedModel} selected={oauthAccountId} onSelect={onSelectAccount} />
+            )}
             {editing && (
               <button type="button" className="edit-cancel-btn" title="Cancel edit (Esc)" aria-label="Cancel edit" onClick={() => onCancelEdit?.()}>
                 Cancel

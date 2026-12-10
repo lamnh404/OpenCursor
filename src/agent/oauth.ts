@@ -1042,9 +1042,9 @@ export async function getAccountLimits(id: string, signal?: AbortSignal): Promis
 }
 
 /** Fetch quota windows for enabled accounts of a provider kind (earliest-unblocking account wins). */
-export async function getOAuthQuotaLimits(kind: OAuthKind, signal?: AbortSignal): Promise<OAuthLimit[]> {
+export async function getOAuthQuotaLimits(kind: OAuthKind, signal?: AbortSignal, accountId?: string): Promise<OAuthLimit[]> {
   if (!supportsOAuthQuota(kind)) return [];
-  const pool = enabledOfKind(kind);
+  const pool = accountId ? enabledOfKind(kind).filter(account => account.id === accountId) : enabledOfKind(kind);
   if (!pool.length) return [];
   const results = await Promise.all(pool.map(async (acc) => {
     try {
@@ -1345,9 +1345,15 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
   modelParams?: ModelParams;
   temperature?: number;
   sampling?: SamplingParams;
+  /** Pin the request to one account of this kind: no balancing or failover. */
+  accountId?: string;
   signal: AbortSignal;
 }): AsyncGenerator<ProviderEvent> {
   opts.signal.throwIfAborted();
+  if (opts.accountId) {
+    yield* streamPinnedAccount(kind, opts.accountId, opts);
+    return;
+  }
   const candidates = await waitForAccount(rankedAccounts(kind, opts.signal), opts.signal);
   opts.signal.throwIfAborted();
   let lastError: unknown;
@@ -1382,6 +1388,36 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
   if (!connected.length) throw stopOAuthRetries(new Error(`${OAUTH_LABEL[kind]} is not connected`));
   const retryAt = Math.min(...connected.map(account => accountCooldowns.get(account.id) ?? Date.now()));
   throw stopOAuthRetries(new ChatHTTPError(429, `${OAUTH_LABEL[kind]} accounts are temporarily unavailable. Retry in ${Math.max(1, Math.ceil((retryAt - Date.now()) / 1000))} seconds.`));
+}
+
+/** Describe a pinned account for user-facing errors without exposing tokens. */
+function pinnedAccountLabel(account: OAuthAccount | undefined, id: string): string {
+  return account?.email || id.slice(id.indexOf(":") + 1) || id;
+}
+
+/**
+ * A chat pinned to one account never switches to another: usage stays
+ * separated, and a quota error surfaces so the run waits for that account.
+ */
+async function* streamPinnedAccount(kind: OAuthKind, id: string, opts: Parameters<typeof streamOAuthChat>[1]): AsyncGenerator<ProviderEvent> {
+  const account = accounts.get(id);
+  if (!account || account.kind !== kind) {
+    throw stopOAuthRetries(new OAuthAccountError(`The ${OAUTH_LABEL[kind]} account pinned to this chat (${pinnedAccountLabel(account, id)}) is no longer connected. Pick another account or Auto in the chat's account selector.`));
+  }
+  if (account.disabled) {
+    throw stopOAuthRetries(new OAuthAccountError(`The ${OAUTH_LABEL[kind]} account pinned to this chat (${pinnedAccountLabel(account, id)}) is disabled. Enable it in settings, or pick another account or Auto.`));
+  }
+  const requestId = crypto.randomUUID();
+  const stream = kind === "claude-code" ? streamClaudeCode(id, opts)
+    : kind === "antigravity" ? streamAntigravity(id, opts) : kind === "codex" ? streamCodex(id, opts) : streamProviderAccount(id, opts);
+  try {
+    for await (const event of stream) yield event.type === "usage" ? { ...event, requestId } : event;
+    accountCooldowns.delete(id);
+  } catch (error) {
+    opts.signal.throwIfAborted();
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    throw stopOAuthRetries(error);
+  }
 }
 
 /**

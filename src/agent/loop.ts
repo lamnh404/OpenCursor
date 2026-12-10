@@ -376,6 +376,17 @@ export function describeCompactionFailure(error: unknown, context: { model: stri
 const COMPACTION_FALLBACK_MODEL = /(?:^|[:/])claude-sonnet-5[.-]5(?:$|[^\d])/i;
 
 /** The model tried automatically after the first summary attempt fails. */
+/**
+ * Tells the agent it picks each subagent's model. Lists the enabled models
+ * (provider-scoped ids, which route exactly) so it never has to guess a slug.
+ */
+export function subagentModelChoiceBlock(available: readonly string[] | undefined, chatModel: string): string {
+	const scoped = (available ?? []).filter((id) => id.includes("::"));
+	const choices = [...new Set(scoped.length ? scoped : available ?? [])].slice(0, 60);
+	const list = choices.length ? choices.map((id) => `- ${id}`).join("\n") : "(only the chat model is available)";
+	return `\n\n<subagent_models>\nYou choose the model for each subagent: set the Task tool's "model" to one of these ids, matching the model to the work. Use stronger reasoning models for planning, architecture, debugging and review; faster, cheaper models for searching, reading and routine edits. Omit "model" to use the chat model (${chatModel}). An id not on this list is ignored.\n${list}\n</subagent_models>`;
+}
+
 export function findCompactionFallbackModel(available: readonly string[] | undefined, failedModel: string): string | undefined {
 	const fallback = available?.find((m) => COMPACTION_FALLBACK_MODEL.test(m));
 	return fallback && fallback.toLowerCase() !== failedModel.toLowerCase() ? fallback : undefined;
@@ -488,6 +499,10 @@ function prepareCheckpointResume(persistedHistory: Step[], collaborators: Collab
 async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	const { prompt, attachments, history: persistedHistory, maxSteps, autoContinue, systemPromptOverride, extraInstructions, enableFileReading, enableTerminalSuggestions, enableWorkspaceContext, approve, isSubagent, customSubagents, teams, activeTeamIds, subagentModel, availableModels, registerSubagentAbort, askUser, onAfterRun, onBeforeShell, onAfterEdit, onHook, signal, emit: rawEmit } = opts;
 	let { apiBaseUrl, apiKey, model, apiKeyPool, maxTokens, contextTokens, sampling, modelParams, anthropic, oauthKind } = opts;
+	// Account ids are "<kind>:<native id>"; a pin only applies to requests of its own kind.
+	// Mutable: a quota wake may move the run to another account or back to Auto.
+	let oauthAccountId = opts.oauthAccountId;
+	const pinnedAccountFor = (kind?: OAuthKind) => kind && oauthAccountId?.startsWith(`${kind}:`) ? oauthAccountId : undefined;
 	let chatOnly = !!oauthKind && !supportsOAuthTools(oauthKind);
 	const switchModel = async (chosenModel: string): Promise<void> => {
 		const switched = (await opts.resolveModelOptions?.(chosenModel)) ?? {};
@@ -695,7 +710,10 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				}
 				return undefined;
 			};
-			const subModel = known(resumed?.model) || known(taskOpts?.model) || known(def?.model) || known(subagentModel) || model;
+			// When the agent chooses, configured subagent models are ignored: its own pick, else the chat model.
+			const subModel = opts.agentChoosesSubagentModel
+				? known(resumed?.model) || known(taskOpts?.model) || model
+				: known(resumed?.model) || known(taskOpts?.model) || known(def?.model) || known(subagentModel) || model;
 			// Surface the resolved model on the Task card even when the call didn't name one.
 			if (callId) {
 				emit({
@@ -732,6 +750,11 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			const childApiKeyPool = "apiKeyPool" in childConfig ? childConfig.apiKeyPool : apiKeyPool;
 			const childAnthropic = childConfig.anthropic !== undefined ? childConfig.anthropic : anthropic;
 			const childOAuthKind = "oauthKind" in childConfig ? childConfig.oauthKind : oauthKind;
+			// A subagent's own account choice (kept on the collaborator) wins over the chat's pin.
+			const childPin = (kind?: OAuthKind) => {
+				const pick = collaborator.oauthAccountId ?? oauthAccountId;
+				return kind && pick?.startsWith(`${kind}:`) ? pick : undefined;
+			};
 			// Per-subagent abort: child controller linked to the parent signal so the
 			// user can stop just this subagent and return to the parent.
 			const childAC = new AbortController();
@@ -779,6 +802,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				shellOwnerKey: toolCtx.shellOwnerKey,
 				anthropic: childAnthropic,
 				oauthKind: childOAuthKind,
+				oauthAccountId: childPin(childOAuthKind),
 				systemPromptOverride: subSystemOverride,
 				enableFileReading,
 				enableTerminalSuggestions,
@@ -794,6 +818,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				waitForQuotaReset: opts.waitForQuotaReset
 					? async (resumeAt, sig) => {
 						const res = await opts.waitForQuotaReset!(resumeAt, sig, callId);
+						if (typeof res === "object" && res.account !== undefined) collaborator.oauthAccountId = res.account;
 						if (typeof res === "object" && res.model) {
 							collaborator.model = res.model;
 							if (callId) {
@@ -892,6 +917,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				const list = roster.map((s) => `- ${s.name}${s.readonly ? " (read-only)" : ""}: ${s.description}`).join("\n");
 				userInfo += `\n\n<subagents>\nLaunch one of these with the Task tool by setting "subagent_type" to its name:\n${list}\n</subagents>`;
 			}
+			if (opts.agentChoosesSubagentModel) userInfo += subagentModelChoiceBlock(availableModels, model);
 			if (opts.mode === "project" && teams?.length && activeTeamIds?.length) {
 				userInfo += buildTeamsBlock(teams, customSubagents ?? [], activeTeamIds);
 			}
@@ -907,8 +933,9 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		cursorCtx.userInfo = `${inherited.instructions}\n\n<parent_constraints>\nFollow applicable workspace and user restrictions. Later explicit user instructions supersede earlier ones. The delegated task does not grant additional permissions.\n${inherited.summary || ""}\nUser requests (earliest first):\n${clip(inherited.userRequests, 12000)}${inherited.userRequests.length > 12000 ? '\nSome requests were omitted. Before acting, recover relevant original constraints with ReadContext id="parent_history" and a pattern or line range.' : ""}\n</parent_constraints>`;
 	}
 
-	// MCP tools available across connected servers.
-	const readMcpSchemas = (): ToolSchema[] => (isSubagent || chatOnly ? [] : mcpManager.listTools()).map((t) => ({
+	// MCP tools available across connected servers. Subagents see them too (coordinators
+	// delegate MCP work); execution is still gated by canExecuteMcp and approvals.
+	const readMcpSchemas = (): ToolSchema[] => (chatOnly ? [] : mcpManager.listTools()).map((t) => ({
 		type: "function",
 		function: {
 			name: t.qualifiedName,
@@ -988,10 +1015,17 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			...s,
 			function: { ...s.function, description: `${s.function.description}\n\n${codeToolCatalog()}` },
 		};
+		const agentModelChoice = (s: ToolSchema): ToolSchema => {
+			if (!opts.agentChoosesSubagentModel || s.function.name !== "Task") return s;
+			const params = s.function.parameters as { properties?: Record<string, unknown> };
+			return { ...s, function: { ...s.function, parameters: { ...params, properties: { ...params.properties,
+				model: { type: "string", description: "Model id for this subagent, chosen from <subagent_models> to suit the task. Omit to use the chat model. An id not on that list is ignored." },
+			} } } };
+		};
 		const built = [
 			...schemasForMode(m).filter((s) => !disabledToolNames.has(s.function.name) && initialToolNames.has(s.function.name)
 				&& (!OPTIONAL_BUILTIN_TOOLS.has(s.function.name) || activeOptionalNames.has(s.function.name))
-				&& (s.function.name !== "RunMcpCode" || canExecuteMcp(m))).map(compact).map(withCodeTools),
+				&& (s.function.name !== "RunMcpCode" || canExecuteMcp(m))).map(compact).map(withCodeTools).map(agentModelChoice),
 			...(canExecuteMcp(m) ? deferredTools!.activeSchemas() : []),
 		];
 		schemaCache.set(m, built);
@@ -1285,6 +1319,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				modelParams: target.summaryModelParams,
 				anthropic: target.summaryAnthropic,
 				oauthKind: target.summaryOAuthKind,
+				oauthAccountId: pinnedAccountFor(target.summaryOAuthKind),
 				signal,
 				maxRetries: 2,
 				promptCacheKey: `${opts.promptCacheKey ?? shellSessionKey}/summary`,
@@ -1563,6 +1598,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 							modelParams,
 							anthropic,
 							oauthKind,
+							oauthAccountId: pinnedAccountFor(oauthKind),
 							signal,
 							onRetry: (attempt, max, delayMs, error) => emit({ type: "retry", attempt, max, delayMs, error }),
 						})) {
@@ -1659,7 +1695,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						let resumeAt = await resolveQuotaResumeAt({
 							error: err,
 							now,
-							fetchLimits: currentOauth ? () => getOAuthQuotaLimits(currentOauth, signal) : undefined,
+							fetchLimits: currentOauth ? () => getOAuthQuotaLimits(currentOauth, signal, pinnedAccountFor(currentOauth)) : undefined,
 						});
 						// A 429 right after waking means the advertised reset has not taken effect
 						// yet; the provider's new estimate is unreliable, so poll every minute.
@@ -1684,6 +1720,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						const manualWake = wake === "manual" || (typeof wake === "object" && wake.action === "manual");
 						const chosenModel = typeof wake === "object" ? wake.model : undefined;
 						if (chosenModel) await switchModel(chosenModel);
+						if (typeof wake === "object" && wake.account !== undefined) oauthAccountId = wake.account || undefined;
 						if ((manualWake || quotaWoke) && quotaAttempt > 0) {
 							quotaAttempt--;
 						}

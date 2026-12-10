@@ -362,6 +362,8 @@ function normalizeOpenAIMessages(messages: WireMessage[], googleModel?: string, 
 export interface AuxiliaryRequestOptions {
   signal?: AbortSignal;
   apiKeyPool?: ApiKeyPool;
+  /** OAuth account the owning chat is pinned to. */
+  oauthAccountId?: string;
   onUsage?: (event: Extract<ProviderEvent, { type: "usage" }>) => void;
 }
 
@@ -412,7 +414,7 @@ export async function generateTitle(apiBaseUrl: string, apiKey: string, model: s
     // Fable's always-on thinking rejects forced tool calls, including set_title.
     let text = "";
     const gen = streamChat({
-      apiBaseUrl, apiKey, apiKeyPool: options?.apiKeyPool, anthropic, oauthKind, maxRetries: options?.apiKeyPool ? 5 : 1,
+      apiBaseUrl, apiKey, apiKeyPool: options?.apiKeyPool, anthropic, oauthKind, oauthAccountId: oauthKind ? options?.oauthAccountId : undefined, maxRetries: options?.apiKeyPool ? 5 : 1,
       model,
       messages: [{ role: "system", content: sys }, { role: "user", content: prompt }],
       maxTokens: responses || claude || google || reference ? 4096 : 200,
@@ -626,7 +628,7 @@ export function streamChat(opts: StreamChatOpts): AsyncGenerator<ProviderEvent> 
 
 function streamChatWithRetry(opts: StreamChatOpts): AsyncGenerator<ProviderEvent> {
   if (opts.oauthKind) {
-    const make = () => streamOAuthChat(opts.oauthKind!, { model: opts.model, messages: opts.messages, tools: opts.tools, maxTokens: opts.maxTokens, modelParams: opts.modelParams, sampling: opts.sampling, temperature: opts.temperature, promptCacheKey: opts.promptCacheKey, signal: opts.signal });
+    const make = () => streamOAuthChat(opts.oauthKind!, { model: opts.model, messages: opts.messages, tools: opts.tools, maxTokens: opts.maxTokens, modelParams: opts.modelParams, sampling: opts.sampling, temperature: opts.temperature, promptCacheKey: opts.promptCacheKey, accountId: opts.oauthAccountId?.startsWith(`${opts.oauthKind}:`) ? opts.oauthAccountId : undefined, signal: opts.signal });
     return streamWithRetry(make, opts.signal, opts.onRetry, opts.maxRetries ?? 3, opts.model);
   }
   if (opts.apiKeyPool) {

@@ -52,18 +52,17 @@ export const CLAUDE_OAUTH_CONFIG = {
 
 const OAUTH_BETA = "oauth-2025-04-20";
 const CLAUDE_SYSTEM_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude.";
-const CC_ENTRYPOINT = "sdk-cli";
+const CC_ENTRYPOINT = "cli";
 const BILLING_PREFIX = "x-anthropic-billing-header:";
 
 /** Claude Code CLI fingerprint sent with OAuth message requests (static, as in the reference registry). */
 const CLAUDE_CLI_HEADERS: Record<string, string> = {
   "anthropic-dangerous-direct-browser-access": "true",
-  "user-agent": `claude-cli/${CLAUDE_CLI_VERSION} (external, sdk-cli)`,
+  "user-agent": `claude-cli/${CLAUDE_CLI_VERSION} (external, ${CC_ENTRYPOINT})`,
   "x-app": "cli",
-  "x-stainless-helper-method": "stream",
   "x-stainless-retry-count": "0",
-  "x-stainless-runtime-version": "v24.14.0",
-  "x-stainless-package-version": "0.80.0",
+  "x-stainless-runtime-version": "v26.12.1",
+  "x-stainless-package-version": "0.128.0",
   "x-stainless-runtime": "node",
   "x-stainless-lang": "js",
   "x-stainless-arch": "arm64",
@@ -71,7 +70,7 @@ const CLAUDE_CLI_HEADERS: Record<string, string> = {
   "x-stainless-timeout": "600",
 };
 
-/** cc_version=<ver>.<build>; cc_entrypoint=sdk-cli; cch=<sha256(body)[0:5]> */
+/** cc_version=<ver>.<build>; cc_entrypoint=cli; cch=<sha256(body)[0:5]> */
 function billingHeader(body: unknown, sessionId: string): string {
   const cch = createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 5);
   const build = createHash("sha256").update(`build:${sessionId}`).digest("hex").slice(0, 3);
@@ -119,7 +118,7 @@ export function claudeOAuthHeaders(accessToken: string, options: {
     "anthropic-version": CLAUDE_OAUTH_CONFIG.apiVersion,
     "anthropic-beta": [...new Set([OAUTH_BETA, ...(options.betas ?? [])])].join(","),
     accept: options.stream ? "text/event-stream" : "application/json",
-    "user-agent": `claude-cli/${CLAUDE_CLI_VERSION} (external, cli)`,
+    "user-agent": `claude-cli/${CLAUDE_CLI_VERSION} (external, ${CC_ENTRYPOINT})`,
   };
 }
 

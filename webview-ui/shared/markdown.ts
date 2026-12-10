@@ -120,7 +120,7 @@ function scheme(value: string): string | undefined {
 }
 function safeHref(value: string): boolean {
   const found = scheme(value);
-  return found === undefined ? !/^[\\/]{2}/.test(value.trim()) : found === "http" || found === "https" || found === "mailto";
+  return found === undefined ? !/^[\\/]{2}/.test(value.trim()) : found === "http" || found === "https" || found === "mailto" || found === "file" || (found.length === 1 && /^[a-z]:[\\/]/i.test(value.trim()));
 }
 function safeSrc(value: string): boolean {
   const found = scheme(value);

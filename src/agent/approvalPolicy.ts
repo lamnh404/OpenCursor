@@ -300,9 +300,151 @@ function splitShell(command: string, ps: boolean): ShellSplit {
 	return { parts, balanced };
 }
 
+/** Index just past the quote opening at `i` (`'`, `"` or backtick), or -1 when unterminated. */
+function skipQuote(s: string, i: number): number {
+	const q = s[i];
+	if (q === "'") {
+		const end = s.indexOf("'", i + 1);
+		return end < 0 ? -1 : end + 1;
+	}
+	for (let j = i + 1; j < s.length; j++) {
+		const c = s[j];
+		if (c === "\\") { j++; continue; }
+		if (c === q) return j + 1;
+		// `"$(echo ")")"`: a nested quote inside a substitution doesn't close the outer one.
+		if (q === '"' && (c === "`" || (c === "$" && (s[j + 1] === "(" || s[j + 1] === "{")))) {
+			const end = c === "`" ? skipQuote(s, j) : skipBalanced(s, j + 1, s[j + 1], s[j + 1] === "(" ? ")" : "}");
+			if (end < 0) return -1;
+			j = end - 1;
+		}
+	}
+	return -1;
+}
+
+/** Index just past the bracket group opening at `i`, or -1 when unterminated. */
+function skipBalanced(s: string, i: number, open: string, close: string): number {
+	let depth = 0;
+	for (let j = i; j < s.length; j++) {
+		const c = s[j];
+		if (c === "\\") { j++; continue; }
+		if (c === "'" || c === '"' || c === "`") {
+			const end = skipQuote(s, j);
+			if (end < 0) return -1;
+			j = end - 1;
+			continue;
+		}
+		if (c === open) depth++;
+		else if (c === close && --depth === 0) return j + 1;
+	}
+	return -1;
+}
+
+const SHELL_WORD_END = /[\s;&|()<>]/;
+// Programs that execute their stdin as shell code; their heredoc body is code, not data.
+const STDIN_SHELLS = /^(?:(?:ba|z|k|c|da|tc|fi|a)?sh|pwsh|powershell|ssh|eval|source)$/i;
+
+const feedsShell = (line: string) =>
+	line.split(/[\s;&|()]+/).some((word) => STDIN_SHELLS.test(word.replace(/['"\\]/g, "").replace(/^.*\//, "")));
+
+/**
+ * Remove POSIX heredoc bodies so the lexer doesn't read data as code: an
+ * apostrophe in `<<'E'` text looks like an unclosed quote. Only a top-level
+ * `<<` (outside quotes, comments, `${}` and arithmetic) counts, and lines that
+ * pipe into a shell keep their bodies. Anything unusual (unterminated body or
+ * quote) returns the command unchanged, so the strict path still applies.
+ * `expanded` holds unquoted-delimiter bodies, which still undergo `$(...)`.
+ */
+export function extractHeredocs(command: string): { command: string; expanded: string[] } {
+	const unchanged = { command, expanded: [] as string[] };
+	const expanded: string[] = [];
+	let pending: Array<{ delim: string; strip: boolean; quoted: boolean }> = [];
+	let out = "";
+	let copied = 0;
+	let lineStart = 0;
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		const next = command[i + 1];
+		if (c === "\\") { i++; continue; }
+		if (c === "$" && next === "'") {
+			let j = i + 2;
+			while (j < command.length && command[j] !== "'") j += command[j] === "\\" ? 2 : 1;
+			if (j >= command.length) return unchanged;
+			i = j;
+			continue;
+		}
+		if (c === "'" || c === '"' || c === "`") {
+			const end = skipQuote(command, i);
+			if (end < 0) return unchanged;
+			i = end - 1;
+			continue;
+		}
+		if (c === "#" && (i === 0 || SHELL_WORD_END.test(command[i - 1]))) {
+			const nl = command.indexOf("\n", i);
+			if (nl < 0) break;
+			i = nl - 1;
+			continue;
+		}
+		// `${x}`, `$[1<<2]`, `$((1<<2))`, `((x<<2))`: no heredocs inside.
+		const groupAt = c === "$" && (next === "{" || next === "[" || command.startsWith("((", i + 1)) ? i + 1 : command.startsWith("((", i) ? i : -1;
+		if (groupAt >= 0) {
+			const open = command[groupAt];
+			const end = skipBalanced(command, groupAt, open, open === "{" ? "}" : open === "[" ? "]" : ")");
+			if (end < 0) return unchanged;
+			i = end - 1;
+			continue;
+		}
+		if (c === "<" && next === "<") {
+			if (command[i + 2] === "<") { i += 2; continue; }
+			let j = i + 2;
+			const strip = command[j] === "-";
+			if (strip) j++;
+			while (command[j] === " " || command[j] === "\t") j++;
+			const start = j;
+			while (j < command.length && !SHELL_WORD_END.test(command[j])) {
+				if (command[j] === "\\") j += 2;
+				else if (command[j] === "'" || command[j] === '"') {
+					const end = skipQuote(command, j);
+					if (end < 0) return unchanged;
+					j = end;
+				} else j++;
+			}
+			const word = command.slice(start, j);
+			if (!word) return unchanged;
+			pending.push({ delim: word.replace(/\\([\s\S])|['"]/g, (_m, ch) => ch ?? ""), strip, quoted: /['"\\]/.test(word) });
+			i = j - 1;
+			continue;
+		}
+		if (c !== "\n") continue;
+		if (!pending.length) { lineStart = i + 1; continue; }
+		const keep = feedsShell(command.slice(lineStart, i));
+		let pos = i + 1;
+		for (const doc of pending) {
+			const bodyStart = pos;
+			for (;;) {
+				if (pos > command.length) return unchanged;
+				const nl = command.indexOf("\n", pos);
+				const end = nl < 0 ? command.length : nl;
+				const text = command.slice(pos, end);
+				const terminated = (doc.strip ? text.replace(/^\t+/, "") : text) === doc.delim;
+				if (terminated && !doc.quoted && !keep) expanded.push(command.slice(bodyStart, pos));
+				pos = end + 1;
+				if (terminated) break;
+			}
+		}
+		pending = [];
+		if (keep) { lineStart = i + 1; continue; }
+		out += command.slice(copied, i + 1);
+		copied = Math.min(pos, command.length);
+		lineStart = copied;
+		i = copied - 1;
+	}
+	if (pending.length) return unchanged;
+	return { command: out + command.slice(copied), expanded };
+}
+
 /** Both readings on Windows (PowerShell host, bash in containers); strictest wins. */
 function splitAll(command: string): ShellSplit {
-	const posix = splitShell(command, false);
+	const posix = splitShell(extractHeredocs(command).command, false);
 	if (!isWindowsShell()) return posix;
 	const ps = splitShell(command, true);
 	return { parts: [...new Set([...posix.parts, ...ps.parts])], balanced: posix.balanced && ps.balanced };
@@ -324,20 +466,21 @@ export function shellCommandBalanced(command: string): boolean {
 }
 
 /** Inspect visible substitutions without executing source or claiming a shell sandbox. */
-function scanSubstitutions(command: string, ps: boolean, depth = 0): { commands: string[]; dynamic: boolean } {
+function scanSubstitutions(command: string, ps: boolean, depth = 0, literalQuotes = false): { commands: string[]; dynamic: boolean } {
 	if (depth > 16) return { commands: [], dynamic: true };
 	const commands: string[] = [];
-	let dynamic = splitShell(command, ps).parts.some((part) => /^(?:(?:eval|exec|source|\.|(?:ba|z|k|c)?sh|pwsh|powershell|cmd|if|for|while|until|case|select)\s|(?:function\s+)?[\w-]+\s*\(\)\s*\{)/i.test(part));
+	let dynamic = !literalQuotes && splitShell(command, ps).parts.some((part) => /^(?:(?:eval|exec|source|\.|(?:ba|z|k|c)?sh|pwsh|powershell|cmd|if|for|while|until|case|select)\s|(?:function\s+)?[\w-]+\s*\(\)\s*\{)/i.test(part));
 	// `{rm,-rf,x}` at command position is brace expansion into a command.
-	if (!ps && /(?:^|[;&|\n(]\s*)\{[^\s{}]*,/.test(command)) dynamic = true;
+	if (!ps && !literalQuotes && /(?:^|[;&|\n(]\s*)\{[^\s{}]*,/.test(command)) dynamic = true;
 	let quote: "'" | '"' | undefined;
 	const escape = ps ? "`" : "\\";
 	for (let i = 0; i < command.length; i++) {
 		const c = command[i];
 		if (quote === "'") { if (c === "'") quote = undefined; continue; }
 		if (c === escape) { i++; continue; }
-		if (c === "'" && !quote) { quote = "'"; continue; }
-		if (c === '"') { quote = quote === '"' ? undefined : '"'; continue; }
+		// Unquoted heredoc bodies expand `$`, `\` and backticks, but quotes are plain text there.
+		if (!literalQuotes && c === "'" && !quote) { quote = "'"; continue; }
+		if (!literalQuotes && c === '"') { quote = quote === '"' ? undefined : '"'; continue; }
 		const parenthesized = (c === "$" || c === "<" || c === ">" || (ps && c === "@")) && command[i + 1] === "(";
 		if (c === "$" || parenthesized || (!ps && c === "`")) dynamic = true;
 		if (!parenthesized && (ps || c !== "`")) continue;
@@ -364,7 +507,13 @@ function scanSubstitutions(command: string, ps: boolean, depth = 0): { commands:
 }
 
 function shellSubstitutions(command: string): { commands: string[]; dynamic: boolean } {
-	const posix = scanSubstitutions(command, false);
+	const { command: code, expanded } = extractHeredocs(command);
+	const posix = scanSubstitutions(code, false);
+	for (const body of expanded) {
+		const inner = scanSubstitutions(body, false, 0, true);
+		posix.commands.push(...inner.commands);
+		posix.dynamic ||= inner.dynamic;
+	}
 	if (!isWindowsShell()) return posix;
 	const ps = scanSubstitutions(command, true);
 	return { commands: [...new Set([...posix.commands, ...ps.commands])], dynamic: posix.dynamic || ps.dynamic };

@@ -9,6 +9,7 @@
 
 import * as React from "react";
 import { SettingsDialog } from "./SettingsDialog";
+import { Toggle } from "./Toggle";
 import { Icon } from "../../shared/icons";
 import { ModelSelect, MultiModelSelect } from "../../shared/ModelSelect";
 import { vscode } from "../../shared/vscode";
@@ -31,6 +32,7 @@ export function SubagentsPanel({
   const subagents = features.subagents ?? [];
   const teams = features.teams ?? [];
   const activeTeamIds = features.activeTeamIds ?? [];
+  const agentChooses = features.agentChoosesSubagentModel === true;
 
   // Draft being edited in a modal (`isNew` decides insert vs replace), plus the
   // pending delete awaiting confirmation. Only one dialog is open at a time.
@@ -105,17 +107,30 @@ export function SubagentsPanel({
         </button>
       </div>
       <p className="panel-hint">Create specialized agents for complex tasks. Subagents can be invoked by the agent to handle focused work in parallel.</p>
-      <div className="row stacked" style={{ borderBottom: "none", paddingTop: 4 }}>
+      <div className="row" style={{ paddingTop: 4 }}>
+        <div className="row-text">
+          <div className="row-title">Let the agent choose subagent models</div>
+          <div className="row-desc">Ignore the configured models below. The agent picks a model from your enabled models for each subagent it launches, or uses the chat model.</div>
+        </div>
+        <Toggle label="Let the agent choose subagent models" checked={agentChooses} onChange={(v) => setFeatures({ agentChoosesSubagentModel: v })} />
+      </div>
+      <div className={"row stacked" + (agentChooses ? " is-overridden" : "")} style={{ borderBottom: "none", paddingTop: 4 }} aria-disabled={agentChooses || undefined}>
         <div className="row-text">
           <div className="row-title">Subagent Model</div>
-          <div className="row-desc">Default model for all subagents. A per-subagent override takes precedence; empty = inherit the chat model.</div>
+          <div className="row-desc">
+            {agentChooses
+              ? "Not used while the agent chooses subagent models."
+              : "Default model for all subagents. A per-subagent override takes precedence; empty = inherit the chat model."}
+          </div>
         </div>
-        <ModelSelect
-          models={selectModels}
-          value={features.subagentModel}
-          onChange={(id) => setFeatures({ subagentModel: id })}
-          customItems={[{ value: "", label: "Inherit chat model", desc: "use whatever the chat uses" }]}
-        />
+        <fieldset className="plain-fieldset" disabled={agentChooses}>
+          <ModelSelect
+            models={selectModels}
+            value={features.subagentModel}
+            onChange={(id) => setFeatures({ subagentModel: id })}
+            customItems={[{ value: "", label: "Inherit chat model", desc: "use whatever the chat uses" }]}
+          />
+        </fieldset>
       </div>
       {subagents.length === 0 ? (
         <div className="rss-empty">
@@ -146,7 +161,10 @@ export function SubagentsPanel({
                 <td className="c-mode">
                   <span className={"badge-tag " + (sub.readonly ? "glob" : "always")}>{sub.readonly ? "read-only" : "read-write"}</span>
                 </td>
-                <td className="c-model" title={sub.model || "Inherits the subagent / chat model"}>{sub.model || "inherit"}</td>
+                <td className={"c-model" + (agentChooses ? " is-overridden" : "")}
+                  title={agentChooses ? "The agent chooses this subagent's model" : sub.model || "Inherits the subagent / chat model"}>
+                  {agentChooses ? "agent chooses" : sub.model || "inherit"}
+                </td>
                 <td className="c-actions">
                   <button className="btn-ghost sm" onClick={() => setSubDraft({ value: sub, isNew: false })} title="Edit subagent">
                     Edit
@@ -239,6 +257,7 @@ export function SubagentsPanel({
           isNew={subDraft.isNew}
           existingNames={subagents.filter((s) => s.id !== subDraft.value.id).map((s) => s.name)}
           selectModels={selectModels}
+          agentChooses={agentChooses}
           onClose={() => setSubDraft(null)}
           onSave={saveSub}
         />
@@ -430,6 +449,7 @@ function SubagentModal({
   isNew,
   existingNames,
   selectModels,
+  agentChooses = false,
   onClose,
   onSave,
 }: {
@@ -437,6 +457,7 @@ function SubagentModal({
   isNew: boolean;
   existingNames: string[];
   selectModels: { id: string; name: string }[] | ModelDef[];
+  agentChooses?: boolean;
   onClose: () => void;
   onSave: (s: SubagentDef) => void;
 }) {
@@ -475,15 +496,18 @@ function SubagentModal({
               Read-only — can explore and report, but cannot edit files or run commands
             </label>
           </div>
-          <label className="fc-field">
+          <div className={"fc-field" + (agentChooses ? " is-overridden" : "")}>
             <span>Model</span>
-            <ModelSelect
-              models={selectModels as ModelDef[]}
-              value={draft.model ?? ""}
-              onChange={(id) => set({ model: id })}
-              customItems={[{ value: "", label: "Use subagent / chat model", desc: "inherit the default" }]}
-            />
-          </label>
+            <fieldset className="plain-fieldset" disabled={agentChooses}>
+              <ModelSelect
+                models={selectModels as ModelDef[]}
+                value={draft.model ?? ""}
+                onChange={(id) => set({ model: id })}
+                customItems={[{ value: "", label: "Use subagent / chat model", desc: "inherit the default" }]}
+              />
+            </fieldset>
+            {agentChooses && <span className="fc-help">Not used while the agent chooses subagent models. Your choice is kept for when you turn that off.</span>}
+          </div>
           <label className="fc-field">
             <span>System Prompt</span>
             <textarea

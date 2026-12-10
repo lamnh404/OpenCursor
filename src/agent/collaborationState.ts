@@ -13,6 +13,8 @@ export interface Collaborator {
   title: string;
   type?: string;
   model: string;
+  /** Account chosen for this subagent on resume: undefined = follow the chat, "" = Auto, else a pinned account id. */
+  oauthAccountId?: string;
   readonly: boolean;
   status: "running" | "completed" | "failed" | "interrupted";
   history: Step[];

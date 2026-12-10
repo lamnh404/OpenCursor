@@ -29,7 +29,7 @@ export function mapStainlessArch() {
 }
 // Anthropic API version (single source — reused across claude-format providers/executors)
 export const ANTHROPIC_API_VERSION = "2023-06-01";
-export const CLAUDE_CLI_VERSION = "2.1.290";
+export const CLAUDE_CLI_VERSION = "2.1.337";
 // Shared Claude-compatible API headers (reused across claude-format providers)
 export const CLAUDE_API_HEADERS: ProtocolRecord = {
     "Anthropic-Version": ANTHROPIC_API_VERSION,
@@ -87,10 +87,10 @@ export const KIMI_CODING_BASE_URL = "https://api.kimi.com/coding/v1/messages";
 // Default base for dynamic compat providers (openai-compatible-* / anthropic-compatible-*) when user gives no baseUrl
 export const OPENAI_COMPAT_BASE = "https://api.openai.com/v1";
 export const ANTHROPIC_COMPAT_BASE = "https://api.anthropic.com/v1";
-// Official Antigravity Hub Desktop 2.24.0 fingerprint captured from macOS arm64.
+// Official Antigravity Hub Desktop 2.33.0 fingerprint captured from macOS arm64.
 // Keep this static even when OpenCursor runs on Linux: the provider profile is
 // intentionally matching the Hub client, not the server host.
-export const ANTIGRAVITY_IDE_VERSION = "2.24.0";
+export const ANTIGRAVITY_IDE_VERSION = "2.33.0";
 export const ANTIGRAVITY_IDE_BASE_URL = "https://daily-cloudcode-pa.googleapis.com";
 export const ANTIGRAVITY_IDE_USER_AGENT = `antigravity/hub/${ANTIGRAVITY_IDE_VERSION} darwin/arm64`;
 // Antigravity OAuth client credentials (public CLI client — duplicated in usage.js + src/lib/oauth)

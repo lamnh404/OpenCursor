@@ -291,6 +291,8 @@ export interface FeatureConfig {
   teams: TeamDef[];
   activeTeamIds: string[];
   subagentModel: string;
+  /** Ignore the configured subagent models; the agent picks each Task's model itself. */
+  agentChoosesSubagentModel?: boolean;
   subagentModelsV2?: boolean;
   autoJudgeModel: string;
   refineModel?: string;

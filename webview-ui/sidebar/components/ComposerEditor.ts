@@ -202,6 +202,17 @@ const serializer = new MarkdownSerializer({
   },
 }, { ...defaultMarkdownSerializer.marks, strike: { open: "~~", close: "~~", mixable: true, expelEnclosingWhitespace: true } }, { escapeExtraCharacters: /[<|]/g });
 
+/**
+ * Copy/cut write Markdown to text/plain because paste only reads text/plain and
+ * parses it as Markdown, so formatting survives a round trip between composers.
+ * A selection inside one code block stays raw so pasting into code adds no fences.
+ */
+function clipboardMarkdown(slice: Slice): string {
+  const only = slice.content.childCount === 1 ? slice.content.firstChild : null;
+  if (only?.type === schema.nodes.code_block && slice.openStart > 0) return only.textContent;
+  return serializer.serialize(schema.nodes.doc.create(null, slice.content));
+}
+
 function markRule(pattern: RegExp, mark: MarkType): InputRule {
   return new InputRule(pattern, (state, match, start, end) => {
     const content = match[1];
@@ -365,6 +376,7 @@ export class ComposerEditor {
     this.view = new EditorView({ mount: element }, {
       state: this.newState(parser.parse("")),
       attributes: { dir: "auto", role: "textbox", "aria-multiline": "true", spellcheck: "true" },
+      clipboardTextSerializer: clipboardMarkdown,
       dispatchTransaction: transaction => {
         this.view.updateState(this.view.state.apply(transaction));
         if (transaction.docChanged) {

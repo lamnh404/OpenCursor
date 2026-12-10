@@ -24,7 +24,7 @@ export const CODEX_CONFIG = {
   path: "/auth/callback",
   scope: "openid profile email offline_access",
   originator: "codex_cli_rs",
-  cliVersion: "0.159.0",
+  cliVersion: "0.167.1",
   responsesUrl: "https://chatgpt.com/backend-api/codex/responses",
   modelsUrl: "https://chatgpt.com/backend-api/codex/models",
   fallbackModels: [

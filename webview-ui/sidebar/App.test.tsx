@@ -1074,6 +1074,82 @@ describe("production chat application lifecycle", () => {
     });
   });
 
+  it("lets the user pick which Claude account (or Auto) a 429 quota wait resumes on", () => {
+    initial({
+      activeId: "A",
+      selectedModel: "__oauth__:claude-code::claude-opus-5-5",
+      oauthAccountId: "claude-code:work",
+      oauthAccounts: [
+        { id: "claude-code:work", kind: "claude-code", label: "work@example.com" },
+        { id: "claude-code:personal", kind: "claude-code", label: "personal@example.com" },
+        { id: "claude-code:spare", kind: "claude-code", label: "spare@example.com" },
+      ],
+    });
+    message({ type: "agentEvent", convId: "A", event: { type: "retry", attempt: 1, max: 4, delayMs: 90_000, resumeAt: Date.now() + 90_000, error: "HTTP 429 Too Many Requests" } });
+    const accountTrigger = () => container.querySelector<HTMLElement>(".quota-wait .resume-account-select")!;
+    expect(accountTrigger().getAttribute("aria-label")).toBe("Account to resume with: work@example.com");
+
+    // Resuming without touching the picker keeps the chat's account.
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>(".quota-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeQuotaWait" });
+
+    message({ type: "agentEvent", convId: "A", event: { type: "retry", attempt: 2, max: 4, delayMs: 90_000, resumeAt: Date.now() + 90_000, error: "HTTP 429 Too Many Requests" } });
+    act(() => accountTrigger().click());
+    const picker = document.querySelector('[role="dialog"][aria-label="Account to resume with"]')!;
+    expect([...picker.querySelectorAll(".model-item-name")].map((n) => n.textContent)).toEqual(["Auto", "work@example.com", "personal@example.com", "spare@example.com"]);
+    act(() => picker.querySelector<HTMLElement>('[aria-label="Use spare@example.com"]')!.click());
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>(".quota-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeQuotaWait", account: "claude-code:spare" });
+
+    message({ type: "agentEvent", convId: "A", event: { type: "retry", attempt: 3, max: 4, delayMs: 90_000, resumeAt: Date.now() + 90_000, error: "HTTP 429 Too Many Requests" } });
+    act(() => accountTrigger().click());
+    act(() => document.querySelector<HTMLElement>('[aria-label="Use Auto"]')!.click());
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>(".quota-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeQuotaWait", account: "" });
+  });
+
+  it("lets the user pick the account a subagent resumes on, both mid-429 and from checkpoint", () => {
+    const accounts = [
+      { id: "claude-code:work", kind: "claude-code", label: "work@example.com" },
+      { id: "claude-code:spare", kind: "claude-code", label: "spare@example.com" },
+    ];
+    const task = (extra: any) => ({ kind: "tool", callId: "task-1", name: "Task", status: "running", input: { prompt: "Review it", model: "claude-opus-5-5" }, subBlocks: [], ...extra });
+    initial({
+      activeId: "A",
+      selectedModel: "__oauth__:claude-code::claude-opus-5-5",
+      oauthAccountId: "claude-code:work",
+      oauthAccounts: accounts,
+      turns: [{ role: "user", text: "Go" }, { role: "assistant", blocks: [task({
+        subStatus: "running",
+        subBlocks: [{ kind: "error", message: "HTTP 429", retrying: { attempt: 1, max: 4, resumeAt: Date.now() + 90_000 } }],
+      })] }],
+    });
+    act(() => container.querySelector<HTMLElement>(".subagent-card")!.click());
+    const pick = (label: string) => {
+      act(() => container.querySelector<HTMLElement>(".resume-account-select")!.click());
+      act(() => document.querySelector<HTMLElement>(`[aria-label="Use ${label}"]`)!.click());
+    };
+    pick("spare@example.com");
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>(".quota-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeQuotaWait", callId: "task-1", account: "claude-code:spare" });
+
+    // The same choice exists once the subagent has stopped, and is sent with the checkpoint resume.
+    message({ type: "initialState", activeId: "A", mode: "ask", selectedModel: "__oauth__:claude-code::claude-opus-5-5", oauthAccountId: "claude-code:work", oauthAccounts: accounts,
+      turns: [{ role: "user", text: "Go" }, { role: "assistant", blocks: [task({ status: "error", subStatus: "error", result: "(subagent failed)" })] }],
+      personas: [], activePersonaId: "default", hasProviders: true, runningConvIds: [], uiPrefs: { motion: "reduced" } });
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>(".sub-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeCheckpoint", callId: "task-1" });
+    pick("spare@example.com");
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>(".sub-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeCheckpoint", callId: "task-1", account: "claude-code:spare" });
+  });
+
   it("pauses on a failed summary, reveals its error on click, and retries with a chosen thinking level", () => {
     initial({ activeId: "A" });
     message({

@@ -9,6 +9,7 @@
 
 import { authErrorMessage } from "./types.js";
 import { authFetch as fetch } from "./network.js";
+import { buildKiroIdentityHeaders } from "../protocols/config/kiroClient.js";
 const BASE64_BLOCK_SIZE = 4;
 
 function validateXaiOAuthEndpoint(rawUrl: unknown, field: string) {
@@ -70,6 +71,7 @@ export async function fetchKiroProfileArn(accessToken: string) {
         "Content-Type": "application/json",
         Accept: "application/json",
         Authorization: `Bearer ${accessToken}`,
+        ...buildKiroIdentityHeaders({ accessToken }),
       },
       body: JSON.stringify({ maxResults: 10 }),
     });

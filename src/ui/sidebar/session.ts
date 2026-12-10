@@ -13,6 +13,9 @@ import type { Step } from "../../agent/types";
 import type { ContextState } from "../../agent/contextState";
 import type { CompactionDecision } from "../../agent/loopTypes";
 
+/** "Resume now" on a quota wait; `account: ""` switches the chat back to Auto. */
+export type QuotaResumeOptions = { callId?: string; model?: string; account?: string };
+
 /** An in-chat approval request awaiting the user's decision. */
 export interface PendingApproval {
   requestId: string;
@@ -40,7 +43,7 @@ export interface RunSession {
   /** In-chat approval requests keyed by requestId. */
   pendingApprovals: Map<string, { info: PendingApproval; resolve: (ok: boolean) => void }>;
   /** Active in-place 429 quota countdown resolvers that wake on "Resume now". */
-  quotaWaiters?: Set<(opts?: { callId?: string; model?: string }) => void>;
+  quotaWaiters?: Set<(opts?: QuotaResumeOptions) => void>;
   /** Runs paused on a failed context summary, keyed by subagent callId ("" = parent run). */
   compactionWaiters?: Map<string, (decision: CompactionDecision) => void>;
   /** User-requested pause: "pending" until a run reaches a safe boundary and blocks there. */
