@@ -360,6 +360,26 @@ function SteeringNote({ text, action }: { text: string; action?: React.ReactNode
   </div>;
 }
 
+/** Yellow band where a resumed subagent picked up again; everything above it is its earlier work. */
+function ResumeDivider({ block }: { block: AssistantBlock & { kind: "resume" } }) {
+  const [open, setOpen] = React.useState(false);
+  const when = block.at ? new Date(block.at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+  return (
+    <div className="continuation-divider resume-divider" role="separator" aria-label="Subagent resumed">
+      <div className="continuation-divider-label">
+        <Icon name="play" size={11} />
+        <strong>Resumed</strong>
+        <span>{[when, block.checkpoint ? "from checkpoint" : ""].filter(Boolean).join(" · ")}</span>
+      </div>
+      {block.prompt && (
+        <div className={"subagent-prompt" + (open ? " open" : " clamp")} onClick={() => setOpen(o => !o)} role="button" title={open ? "Click to collapse" : "Click to expand"}>
+          <Markdown text={block.prompt} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** A continuation checkpoint for this conversation: being written, written, or failed. */
 function CheckpointBox({ block }: { block: AssistantBlock & { kind: "checkpoint" } }) {
   const label = block.status === "running" ? "Creating checkpoint…" : block.status === "done" ? "Checkpoint created" : "Checkpoint failed";
@@ -956,6 +976,7 @@ const AssistantContent = React.memo(function AssistantContent({ turn, turnIndex,
       if (block.kind === "verification") return <VerificationCard key={index} summary={block.summary} />;
       if (block.kind === "steering") return <EditableOutput key={index} turn={turn} turnIndex={turnIndex} blockIndex={sourceIndex(turn, block)} kind="steering"
         render={(action) => <SteeringNote text={block.text} action={action} />} />;
+      if (block.kind === "resume") return <ResumeDivider key={index} block={block} />;
       return <div className="block-group" key={index}>
         <ToolCard block={block} onImplement={onImplement} onOpenSubagent={onOpenSubagent} awaitingApproval={!!taskApprovals[block.callId]?.length} />
         {approvals[block.callId] && <ApprovalCard request={approvals[block.callId]} inline />}
@@ -1016,7 +1037,8 @@ function SubagentChat({
   const subDone = block.subStatus === "finished" || block.subStatus === "cancelled" || block.subStatus === "error";
   const running = !subDone && (block.status === "running" || !!block.subStatus || (block.subBlocks?.length ?? 0) > 0);
   const sub = block.subBlocks ?? [];
-  const taskPrompt = String(block.input?.prompt || "").trim();
+  // A resumed subagent opens with its original task; the resume message sits on the divider.
+  const taskPrompt = String(block.firstPrompt ?? block.input?.prompt ?? "").trim();
   const subType = String(block.input?.subagent_type || "").trim();
   const subName = subType && subType !== "generalPurpose" ? subType : "";
   const [promptOpen, setPromptOpen] = React.useState(false);
@@ -1078,6 +1100,8 @@ function SubagentChat({
                 <VerificationCard key={bi} summary={b.summary} />
               ) : b.kind === "steering" ? (
                 <SteeringNote key={bi} text={b.text} />
+              ) : b.kind === "resume" ? (
+                <ResumeDivider key={bi} block={b} />
               ) : (
                 <div className="block-group" key={bi}><ToolCard block={b} /></div>
               )

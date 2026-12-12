@@ -337,6 +337,12 @@ body.tab-dragging * {
 .continuation-divider-label span {
 	color: var(--fg-dim);
 }
+.resume-divider {
+	margin: 16px 0 8px;
+}
+.resume-divider .subagent-prompt {
+	color: var(--fg);
+}
 /* Same band as the continuation divider: a checkpoint is where a continuation would start. */
 .checkpoint-box {
 	display: flex;

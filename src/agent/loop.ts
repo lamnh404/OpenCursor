@@ -407,6 +407,14 @@ export async function runAgent(opts: RunAgentOptions): Promise<void> {
 	return withWorkspaceRoot(opts.workspaceRoot, () => withExecutionProfile(opts.executionProfile ?? configuredExecutionProfile(), getWorkspaceRoot(), () => runAgentInWorkspace(opts)));
 }
 
+/** A collaborator's saved transcript for display above its resume; tool output and images are clipped so the event stays small. */
+function resumeDisplayHistory(history: Step[]): Step[] {
+	return history.map((step): Step => step.kind === "tool-result"
+		? { kind: "tool-result", callId: step.callId, name: step.name, status: step.status, output: clip(step.output, 2000), ...(step.outcome ? { outcome: step.outcome } : {}) }
+		: step.kind === "user" ? { kind: "user", text: step.text, ...(step.synthetic ? { synthetic: true } : {}) }
+		: { kind: "assistant", text: step.text, calls: step.calls, ...(step.thinking ? { thinking: step.thinking } : {}) });
+}
+
 const INTERRUPTED_STOP_NOTE = "The user stopped the previous run. Earlier tool calls and results retain the observations and outcomes already recorded; the last assistant response may be incomplete. Continue from that evidence when requested, checking only unfinished or potentially changed work.";
 const CHECKPOINT_CONTINUE_NOTE = "Continue from the last checkpoint without repeating completed work.";
 
@@ -807,6 +815,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				if (decision.action === "checkpoint") await startFrom(decision.record.path);
 				return "run";
 			};
+			// The card shows the collaborator's past work above the resume, so capture it before a checkpoint replaces it.
+			const pastHistory = resumed && callId !== resumed.id ? resumed.history : undefined;
 			if (resumed && !autoResumed) {
 				if (decidingAgents.has(resumed.id)) return `Collaborator ${resumed.id} is waiting for the user to decide how it resumes. Continue independent work.`;
 				decidingAgents.add(resumed.id);
@@ -828,6 +838,13 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			const collaborator: Collaborator = resumed ?? { id: childId, title: taskOpts?.description || subagentName || "subagent", type: subagentName, model: subModel, readonly: subReadonly, status: "running", history: taskOpts?.fork ? structuredClone(persistedHistory) : [], mailbox: [], updatedAt: Date.now() };
 			if (!resumed) collaborators.push(collaborator);
 			collaborator.status = "running"; collaborator.model = subModel; collaborator.readonly = subReadonly;
+			if (resumed && callId) {
+				emit({ type: "subagent-event", callId, event: {
+					type: "subagent-resumed", agentId: resumed.id, at: Date.now(), prompt: subPrompt,
+					...(resumed.historyFromCheckpoint && resumed.history !== pastHistory ? { checkpoint: resumed.historyFromCheckpoint } : {}),
+					...(pastHistory ? { history: resumeDisplayHistory(pastHistory) } : {}),
+				} });
+			}
 			const resolvedChild = opts.resolveModelOptions ? await opts.resolveModelOptions(subModel) : undefined;
 			const childConfig = resolvedChild ?? (subModel === model ? { contextTokens, maxTokens, sampling, modelParams } : {});
 			const childBareModel = childConfig.model ?? stripScope(subModel);

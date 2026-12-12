@@ -13,7 +13,7 @@
 
 import type { ContinuationReason } from "../agent/checkpoint";
 import type { ToolOutcome } from "../agent/toolOutcome";
-import type { QuotaGuardNotice } from "../agent/types";
+import type { QuotaGuardNotice, Step } from "../agent/types";
 
 export type Mode = "agent" | "ask" | "plan" | "multitask" | "project" | "debug";
 
@@ -40,6 +40,7 @@ export type AgentEvent =
   | { type: "usage"; promptTokens: number; completionTokens: number; totalTokens: number; model?: string; requestId?: string; source?: "parent" | "summary" | "subagent"; cachedReadTokens?: number; cachedWriteTokens?: number; cacheReadInputTokens?: number }
   | { type: "run-result"; text: string; durationMs: number }
   | { type: "subagent-event"; callId: string; event: AgentEvent }
+  | { type: "subagent-resumed"; agentId: string; at: number; prompt?: string; checkpoint?: string; history?: Step[] }
   | { type: "mode-changed"; mode: Mode }
   | { type: "shell-notify"; message: string; tasks?: { id: string; title: string }[] }
   | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string; guard?: QuotaGuardNotice }
@@ -79,6 +80,9 @@ export interface ToolBlock {
   subStatus?: "running" | "finished" | "error" | "cancelled";
   /** For task blocks: the subagent's current context occupancy in tokens. */
   subUsedTokens?: number;
+  /** For a task block that resumed a collaborator: its id, and the task it was first given (shown instead of the resume message). */
+  agentId?: string;
+  firstPrompt?: string;
 }
 export interface TextBlock {
   kind: "text";
@@ -130,7 +134,16 @@ export interface CheckpointBlock {
   at?: number;
   error?: string;
 }
-export type AssistantBlock = TextBlock | ThinkingBlock | ToolBlock | ErrorBlock | CompactionBlock | MaxStepsBlock | VerificationBlock | SteeringBlock | CheckpointBlock;
+/** Where a resumed subagent picked up again; earlier blocks are its past work. */
+export interface ResumeBlock {
+  kind: "resume";
+  at: number;
+  /** The message it was resumed with. */
+  prompt?: string;
+  /** The checkpoint it started from instead of its full history. */
+  checkpoint?: string;
+}
+export type AssistantBlock = TextBlock | ThinkingBlock | ToolBlock | ErrorBlock | CompactionBlock | MaxStepsBlock | VerificationBlock | SteeringBlock | CheckpointBlock | ResumeBlock;
 
 export interface UserTurn {
   role: "user";
@@ -693,6 +706,16 @@ export function applyEvent(turns: Turn[], ev: AgentEvent): Turn[] {
     const child = ev.event;
     if (child.type === "run-result") return turns; // summary lands in tool result
     const b = location.block;
+    if (child.type === "subagent-resumed") {
+      const past = child.history ? stepsToSubBlocks(child.history) : { blocks: [] };
+      const divider: ResumeBlock = { kind: "resume", at: child.at, ...(child.prompt ? { prompt: child.prompt } : {}), ...(child.checkpoint ? { checkpoint: child.checkpoint } : {}) };
+      return updateTool(turns, location, {
+        ...b,
+        agentId: child.agentId,
+        ...(past.firstPrompt && !b.firstPrompt ? { firstPrompt: past.firstPrompt } : {}),
+        subBlocks: [...past.blocks, ...(b.subBlocks ?? []), divider],
+      });
+    }
     if (child.type === "usage") {
       if (child.source && child.source !== "parent") return turns;
       return b.subUsedTokens === child.totalTokens ? turns : updateTool(turns, location, { ...b, subUsedTokens: child.totalTokens });
@@ -709,6 +732,45 @@ export function applyEvent(turns: Turn[], ev: AgentEvent): Turn[] {
   }
 
   return turns;
+}
+
+/**
+ * A collaborator's saved transcript as Task-card blocks. Its first request is
+ * returned apart (the card's task); later requests were earlier resumes.
+ */
+export function stepsToSubBlocks(steps: Step[]): { firstPrompt?: string; blocks: AssistantBlock[] } {
+  const blocks: AssistantBlock[] = [];
+  const results = new Map(steps.flatMap(step => step.kind === "tool-result" ? [[step.callId, step] as const] : []));
+  let firstPrompt: string | undefined;
+  for (const step of steps) {
+    if (step.kind === "user") {
+      if (step.synthetic) continue;
+      // A history carried over from a checkpoint opens with the task wrapped in resume instructions.
+      const carried = /^(?:Your task:\n([\s\S]*?)\n\n)?You were paused and your earlier work is summarized in this checkpoint \(([^)]*)\)/.exec(step.text);
+      if (firstPrompt === undefined && !blocks.length) {
+        firstPrompt = carried ? carried[1] ?? "" : step.text;
+        if (carried) blocks.push({ kind: "resume", at: 0, checkpoint: carried[2] });
+      }
+      else if (step.steering) blocks.push({ kind: "steering", text: step.text, at: 0 });
+      else blocks.push({ kind: "resume", at: 0, prompt: step.text });
+    } else if (step.kind === "assistant") {
+      // A truthy endedAt keeps past thinking closed; 0 would read as still streaming.
+      if (step.thinking) blocks.push({ kind: "thinking", text: step.thinking, startedAt: 1, endedAt: 1 });
+      if (step.text.trim()) blocks.push({ kind: "text", text: step.text });
+      for (const call of step.calls) {
+        let input: unknown = {};
+        try { input = JSON.parse(call.arguments || "{}"); } catch { input = { arguments: call.arguments }; }
+        const result = results.get(call.id);
+        blocks.push({
+          kind: "tool", callId: call.id, name: call.name, input,
+          status: result?.status ?? "error",
+          result: result?.output ?? "(interrupted)",
+          ...(result?.outcome ? { outcome: result.outcome } : {}),
+        });
+      }
+    }
+  }
+  return { firstPrompt, blocks };
 }
 
 /** Mark every still-open tool / subagent / thinking block as cancelled or closed. */

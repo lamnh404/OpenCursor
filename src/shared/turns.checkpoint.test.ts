@@ -69,3 +69,52 @@ describe("checkpoint blocks", () => {
     expect(dropOpenCheckpoints(settled)).toBe(settled);
   });
 });
+
+describe("resumed subagent cards", () => {
+  const taskCard = (turns: Turn[]) => {
+    const block = (turns[1] as AssistantTurn).blocks[0];
+    if (block.kind !== "tool") throw new Error("no task card");
+    return block;
+  };
+  const opened = () => applyEvent([{ role: "user", text: "go" }], { type: "tool-call-started", callId: "resume-1", name: "Task", input: { prompt: "Quota reset. Continue.", resume: "home-04" } });
+
+  it("shows the collaborator's past work under its original task, then a divider with the resume message", () => {
+    const turns = applyEvent(opened(), { type: "subagent-event", callId: "resume-1", event: {
+      type: "subagent-resumed", agentId: "home-04", at: 50, prompt: "Quota reset. Continue.",
+      history: [
+        { kind: "user", text: "Remake 04.png" },
+        { kind: "assistant", text: "Painting the walls.", thinking: "walls first", calls: [{ id: "r1", name: "Read", arguments: "{\"path\":\"04.png\"}" }, { id: "r2", name: "Shell", arguments: "{\"command\":\"make\"}" }] },
+        { kind: "tool-result", callId: "r1", name: "Read", output: "image", status: "completed" },
+        { kind: "user", text: "Parent note", synthetic: true },
+      ],
+    } });
+    const card = taskCard(turns);
+    expect(card).toMatchObject({ agentId: "home-04", firstPrompt: "Remake 04.png" });
+    expect(card.subBlocks!.map(block => block.kind)).toEqual(["thinking", "text", "tool", "tool", "resume"]);
+    expect(card.subBlocks![2]).toMatchObject({ callId: "r1", status: "completed", result: "image", input: { path: "04.png" } });
+    expect(card.subBlocks![3]).toMatchObject({ callId: "r2", status: "error", result: "(interrupted)" });
+    expect(card.subBlocks![card.subBlocks!.length - 1]).toEqual({ kind: "resume", at: 50, prompt: "Quota reset. Continue." });
+
+    const live = applyEvent(turns, { type: "subagent-event", callId: "resume-1", event: { type: "text-delta", text: "Furniture now." } });
+    expect(taskCard(live).subBlocks!.slice(-2)).toEqual([{ kind: "resume", at: 50, prompt: "Quota reset. Continue." }, { kind: "text", text: "Furniture now." }]);
+  });
+
+  it("marks earlier resumes and a checkpoint start inside the past work", () => {
+    const turns = applyEvent(opened(), { type: "subagent-event", callId: "resume-1", event: {
+      type: "subagent-resumed", agentId: "home-04", at: 50, prompt: "Again.", checkpoint: "/c/agent-home-04.md",
+      history: [
+        { kind: "user", text: "Your task:\nRemake 04.png\n\nYou were paused and your earlier work is summarized in this checkpoint (/c/old.md). Continue from it." },
+        { kind: "assistant", text: "Walls done.", calls: [] },
+        { kind: "user", text: "Continue with furniture." },
+      ],
+    } });
+    const card = taskCard(turns);
+    expect(card.firstPrompt).toBe("Remake 04.png");
+    expect(card.subBlocks).toEqual([
+      { kind: "resume", at: 0, checkpoint: "/c/old.md" },
+      { kind: "text", text: "Walls done." },
+      { kind: "resume", at: 0, prompt: "Continue with furniture." },
+      { kind: "resume", at: 50, prompt: "Again.", checkpoint: "/c/agent-home-04.md" },
+    ]);
+  });
+});

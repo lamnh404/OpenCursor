@@ -1560,6 +1560,16 @@ describe("persistent collaborators, steering and goal evidence", () => {
       expect(contextState.agents![0].historyFromCheckpoint).toBe(file);
     });
 
+    it("sends the card the collaborator's past history, as it was before the checkpoint replaced it", async () => {
+      const dir = await tempDir();
+      const file = nodePath.join(dir, "04.md");
+      await fsp.writeFile(file, "## Goal\nRemake 04");
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold({ checkpoint: file, checkpointAt: longAgo + 1 })] };
+      const { events } = await run([resume(), answer("04 finished."), answer("Done.")], { contextState, promptCacheKey: "homes", checkpointDir: dir });
+      const resumedEvent = events.find(e => e.type === "subagent-event" && e.event.type === "subagent-resumed");
+      expect(resumedEvent).toMatchObject({ callId: "resume", event: { agentId: "home-04", prompt: "Quota reset. Continue.", checkpoint: file, history: cold().history } });
+    });
+
     it("asks before replaying an uncached history, and reports a cancelled resume to the parent", async () => {
       const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold()] };
       const waitForSubagentCheckpointDecision = vi.fn(async () => ({ action: "cancel" as const }));

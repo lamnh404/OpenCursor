@@ -1017,6 +1017,30 @@ describe("production chat application lifecycle", () => {
     expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeCheckpoint", callId: "task-1", account: "claude-code:spare" });
   });
 
+  it("opens a resumed subagent with its earlier work, original task, and a yellow resume divider", () => {
+    initial({
+      activeId: "A",
+      turns: [{ role: "user", text: "Go" }, { role: "assistant", blocks: [{
+        kind: "tool", callId: "task-2", name: "Task", status: "running", subStatus: "running",
+        input: { prompt: "Pick up where you left off" }, subBlocks: [],
+      }] }],
+    });
+    message({ type: "agentEvent", convId: "A", event: { type: "subagent-event", callId: "task-2", event: {
+      type: "subagent-resumed", agentId: "home-04", at: Date.now(), prompt: "Pick up where you left off",
+      history: [
+        { kind: "user", text: "Remake the home page" },
+        { kind: "assistant", text: "Earlier progress on the hero section.", calls: [] },
+      ],
+    } } });
+    act(() => container.querySelector<HTMLElement>(".subagent-card")!.click());
+    expect(container.querySelector(".subagent-prompt")!.textContent).toContain("Remake the home page");
+    expect(container.textContent).toContain("Earlier progress on the hero section.");
+    const divider = container.querySelector<HTMLElement>(".resume-divider");
+    expect(divider).not.toBeNull();
+    expect(divider!.textContent).toContain("Resumed");
+    expect(divider!.textContent).toContain("Pick up where you left off");
+  });
+
   it("pauses on a failed summary, reveals its error on click, and retries with a chosen thinking level", () => {
     initial({ activeId: "A" });
     message({

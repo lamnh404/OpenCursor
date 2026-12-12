@@ -164,6 +164,8 @@ export type AgentEvent =
   | { type: "usage"; promptTokens: number; completionTokens: number; totalTokens: number; model?: string; requestId?: string; source?: "parent" | "summary" | "subagent"; cachedReadTokens?: number; cachedWriteTokens?: number; cacheReadInputTokens?: number }
   | { type: "run-result"; text: string; durationMs: number }
   | { type: "subagent-event"; callId: string; event: AgentEvent }
+  /** A collaborator resumed in this Task card: show its earlier work, then a divider. `history` is its saved transcript (tool output clipped). */
+  | { type: "subagent-resumed"; agentId: string; at: number; prompt?: string; checkpoint?: string; history?: Step[] }
   | { type: "mode-changed"; mode: Mode }
   | { type: "shell-notify"; message: string; tasks?: { id: string; title: string }[] }
   | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string; guard?: QuotaGuardNotice }
