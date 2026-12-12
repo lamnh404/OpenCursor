@@ -26,8 +26,8 @@ import type {
 import type { ChatWorkspaceState, ConversationGoal, GoalStatus, QueuedMessage, ReviewTarget } from "../../src/shared/chatSession";
 import type { ApprovalPolicy } from "../../src/agent/approvalPolicy";
 export type { ApprovalPolicy } from "../../src/agent/approvalPolicy";
-import type { CheckpointPrompt } from "../../src/shared/chatSession";
-export type { CheckpointPrompt };
+import type { CheckpointPrompt, SubagentCheckpointPrompt } from "../../src/shared/chatSession";
+export type { CheckpointPrompt, SubagentCheckpointPrompt };
 export type {
   Mode,
   AgentEvent,
@@ -133,6 +133,7 @@ export type InMessage =
   | { type: "steeringAccepted"; convId: string }
   | { type: "queueDraft"; convId: string; draft: { text: string; attachments: Attachment[] } }
   | { type: "checkpointPrompt"; convId: string; prompt: CheckpointPrompt | null }
+  | { type: "subagentCheckpointPrompt"; convId: string; prompt?: SubagentCheckpointPrompt; id?: string }
   | { type: "conversationSearchResults"; requestId: number; list: ConversationSummary[] }
   | { type: "configState"; personas: PersonaInfo[]; activePersonaId: string; hasProviders: boolean; teams?: TeamInfo[]; activeTeamIds?: string[]; refineModel?: string; oauthAccounts?: OAuthAccountChoice[]; uiPrefs?: UiPrefs; approvalPolicy?: ApprovalPolicy }
   | { type: "promptRefined"; requestId: string; text?: string; error?: string }
@@ -230,6 +231,7 @@ export type OutMessage =
   | { type: "openCheckpoint"; path: string }
   | { type: "createCheckpoint"; convId?: string }
   | { type: "checkpointDecision"; convId: string; choice: "checkpoint" | "send" | "retry" | "cancel"; model?: string; account?: string }
+  | { type: "subagentCheckpointDecision"; convId: string; id: string; choice: "checkpoint" | "skip" | "cancel"; model?: string; account?: string }
   | { type: "openMention"; kind: MentionKind; path: string }
   | { type: "acceptChange"; path: string }
   | { type: "rejectChange"; path: string }

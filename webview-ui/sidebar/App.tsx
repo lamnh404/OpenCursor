@@ -28,7 +28,7 @@ import { StaggerReveal, TextSwap } from "../shared/TextTransitions";
 import { AnimatedDisclosure } from "../shared/AnimatedDisclosure";
 import { setMotionPreference, type MotionPreference } from "../shared/motionPreference";
 import { WorkflowDialog, GoalBanner, VerificationCard } from "./components/Workflow";
-import type { AgentEvent, ApprovalMode, ApprovalPolicy, ApprovalRequestInfo, AssistantBlock, AssistantTurn, Attachment, CheckpointPrompt, ConversationSummary, ErrorBlock, InMessage, MentionItem, Mode, ModelDef, ModelOption, OAuthAccountChoice, OutMessage, PendingChangeInfo, PersonaInfo, TeamInfo, PreviousConversation, ThinkingBlock, ToolBlock, Turn, UserTurn } from "./types";
+import type { AgentEvent, ApprovalMode, ApprovalPolicy, ApprovalRequestInfo, AssistantBlock, AssistantTurn, Attachment, CheckpointPrompt, SubagentCheckpointPrompt, ConversationSummary, ErrorBlock, InMessage, MentionItem, Mode, ModelDef, ModelOption, OAuthAccountChoice, OutMessage, PendingChangeInfo, PersonaInfo, TeamInfo, PreviousConversation, ThinkingBlock, ToolBlock, Turn, UserTurn } from "./types";
 import { applyEvent, applyToBlocks, closeTrailingThinking, forceSettleOpenWork, parsePartialArgs, renderMentionTokens } from "./types";
 
 function post(msg: OutMessage) {
@@ -1201,6 +1201,57 @@ function CheckpointDecisionCard({ convId, prompt }: { convId: string; prompt: Ch
   );
 }
 
+const SUBAGENT_CHECKPOINT_COPY: Record<SubagentCheckpointPrompt["kind"], { text: (tokens: string) => string; skip: string; cancel: string }> = {
+  "pause-failed": { text: (n) => `Paused, but its checkpoint could not be written. Without one, resuming it later replays about ${n} tokens uncached.`, skip: "Skip checkpoint", cancel: "Cancel" },
+  "resume-cold": { text: (n) => `Resuming with no checkpoint. Its cache has expired, so continuing replays about ${n} tokens uncached.`, skip: "Skip checkpoint and continue", cancel: "Cancel resume" },
+};
+
+/** One subagent waiting on a checkpoint decision. */
+function SubagentCheckpointRow({ convId, prompt }: { convId: string; prompt: SubagentCheckpointPrompt }) {
+  const copy = SUBAGENT_CHECKPOINT_COPY[prompt.kind];
+  const [model, setModel] = React.useState("");
+  const [account, setAccount] = React.useState<string | undefined>(undefined);
+  const [sent, setSent] = React.useState(false);
+  React.useEffect(() => setSent(false), [prompt]);
+  const decide = (choice: "checkpoint" | "skip" | "cancel") => {
+    setSent(true);
+    post({ type: "subagentCheckpointDecision", convId, id: prompt.id, choice,
+      ...(choice === "checkpoint" && model ? { model } : {}),
+      ...(choice === "checkpoint" && account !== undefined ? { account } : {}) });
+  };
+  const locked = sent || prompt.busy;
+  return (
+    <div className="subagent-checkpoint-row" role="group" aria-label={`Checkpoint decision for ${prompt.title}`}>
+      <div className="subagent-checkpoint-title"><Icon name="tools" size={12} /><strong>{prompt.title}</strong></div>
+      <span>{copy.text(prompt.tokens.toLocaleString("en-US"))}</span>
+      {prompt.error && <span className="error-detail">{prompt.error}</span>}
+      {prompt.busy && <span className="error-detail">Writing checkpoint…</span>}
+      <div className="quota-wait-main">
+        <InlineModelPicker selected={model || prompt.model} onSelect={setModel} />
+        <InlineAccountPicker model={model || prompt.model} selected={account ?? (model ? undefined : prompt.account)} onSelect={setAccount} />
+        <span className="checkpoint-decision-actions">
+          <button type="button" className="ap-btn allow" disabled={locked} onClick={() => decide("checkpoint")}>Create checkpoint</button>
+          <button type="button" className="ap-btn" disabled={locked} onClick={() => decide("skip")}>{copy.skip}</button>
+          <button type="button" className="ap-btn" disabled={locked} onClick={() => decide("cancel")}>{copy.cancel}</button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** Red box at the end of the chat, holding every subagent that waits on a checkpoint decision; scrolled into view when one arrives. */
+function SubagentCheckpointBox({ convId, prompts }: { convId: string; prompts: SubagentCheckpointPrompt[] }) {
+  const ref = React.useRef<HTMLDivElement>(null);
+  const newest = prompts[prompts.length - 1]?.id;
+  React.useEffect(() => { ref.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" }); }, [newest]);
+  return (
+    <div ref={ref} className="subagent-checkpoint-box" role="alert" aria-label="Subagents waiting on a checkpoint decision">
+      <div className="subagent-checkpoint-head"><Icon name="clock" size={12} />{prompts.length === 1 ? "A subagent needs a checkpoint decision" : `${prompts.length} subagents need a checkpoint decision`}</div>
+      {prompts.map(p => <SubagentCheckpointRow key={p.id} convId={convId} prompt={p} />)}
+    </div>
+  );
+}
+
 function ApprovalCard({ request, inline }: { request: ApprovalRequestInfo; inline?: boolean }) {
   const [menu, setMenu] = React.useState(false);
   const menuRef = React.useRef<HTMLDivElement>(null);
@@ -1379,6 +1430,7 @@ export function App() {
   // Pending in-chat approval requests, keyed by conversation id.
   const [approvals, setApprovals] = React.useState<Record<string, ApprovalRequestInfo[]>>({});
   const [checkpointPrompts, setCheckpointPrompts] = React.useState<Record<string, CheckpointPrompt>>({});
+  const [subagentCheckpoints, setSubagentCheckpoints] = React.useState<Record<string, SubagentCheckpointPrompt[]>>({});
   const [reviewOpen, setReviewOpen] = React.useState(false);
   const reviewDetailsId = React.useId();
   const changeTotals = pendingChanges.reduce((total, change) => ({
@@ -1881,6 +1933,14 @@ export function App() {
           setDraftTick();
           break;
         }
+        case "subagentCheckpointPrompt":
+          setSubagentCheckpoints((all) => {
+            const list = (all[msg.convId] ?? []).filter(p => p.id !== (msg.prompt?.id ?? msg.id));
+            const next = msg.prompt ? [...list, msg.prompt] : list;
+            const { [msg.convId]: _old, ...rest } = all;
+            return next.length ? { ...rest, [msg.convId]: next } : rest;
+          });
+          break;
         case "checkpointPrompt":
           setCheckpointPrompts((all) => {
             const { [msg.convId]: _closed, ...rest } = all;
@@ -2654,6 +2714,7 @@ export function App() {
 
             </div>
           ))}
+          {activeId && subagentCheckpoints[activeId] && <SubagentCheckpointBox convId={activeId} prompts={subagentCheckpoints[activeId]} />}
           {activeId && checkpointPrompts[activeId] && <CheckpointDecisionCard convId={activeId} prompt={checkpointPrompts[activeId]} />}
           </>
         )}

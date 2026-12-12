@@ -10,7 +10,7 @@
 import * as vscode from "vscode";
 import { SettingsManager } from "../stores/settingsManager";
 import { runAgent } from "../agent/loop";
-import type { CheckpointDecision, CompactionDecision, QuotaWake } from "../agent/loopTypes";
+import type { CheckpointDecision, CompactionDecision, QuotaWake, SubagentCheckpointDecision, SubagentCheckpointRequest, SubagentCheckpointWriter } from "../agent/loopTypes";
 import { getThinkingLevels } from "../agent/oauth/protocols/providers/thinkingLevels.js";
 import { AgentEvent, Mode, Attachment, type Step } from "../agent/types";
 import { stepsTokens } from "../agent/contextEconomy";
@@ -32,7 +32,7 @@ import * as oauth from "../agent/oauth";
 import { recordUsage } from "../stores/usageStore";
 import { DEFAULT_APPROVAL, evaluateApproval, deniedSubject, actionTypeForCall, actionTypesForCall, subjectFor, type ApprovalActionType, type ApprovalMode, type ApprovalPolicy } from "../agent/approvalPolicy";
 import { stripModelScope, suggestPattern } from "./sidebar/approvalSuggest";
-import type { CheckpointPrompt, PendingApproval, QuotaResumeOptions, RunSession } from "./sidebar/session";
+import type { CheckpointPrompt, PendingApproval, QuotaResumeOptions, RunSession, SubagentCheckpointPrompt } from "./sidebar/session";
 import { runHooks, runBlockingHooks } from "../integrations/hooksRunner";
 import { findWorkspaceRoot, getWorkspaceRoot, safePath, withWorkspaceRoot } from "../context/workspaceUtils";
 import { agentTouchedPaths } from "../shared/touchedPaths";
@@ -944,6 +944,13 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         case "createCheckpoint":
           void this.createCheckpoint(typeof data.convId === "string" ? data.convId : undefined);
           break;
+        case "subagentCheckpointDecision":
+          void this._resolveSubagentCheckpoint(typeof data.convId === "string" ? data.convId : undefined, data.id, {
+            choice: data.choice,
+            model: typeof data.model === "string" && data.model ? data.model : undefined,
+            account: this._accountChoice(data.account),
+          }).catch(error => logError("subagent.checkpoint-decision", error, { conversationId: data.convId }));
+          break;
         case "checkpointDecision":
           void this._resolveCheckpointPrompt(typeof data.convId === "string" ? data.convId : undefined, {
             choice: data.choice,
@@ -1772,6 +1779,63 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     session?.compactionWaiters?.get(callId ?? "")?.(decision);
   }
 
+  private _postSubagentCheckpoint(convId: string, prompt: SubagentCheckpointPrompt | null, id?: string): void {
+    this._view?.webview.postMessage({ type: "subagentCheckpointPrompt", convId, ...(prompt ? { prompt } : { id }) });
+  }
+
+  /**
+   * Hold a subagent until the user decides about its missing checkpoint. The
+   * chat it belongs to is brought into view so the red box inside its Task
+   * card is seen; the run waits, other subagents keep working.
+   */
+  private _waitForSubagentCheckpointDecision(convId: string, session: RunSession, request: SubagentCheckpointRequest, write: SubagentCheckpointWriter, signal: AbortSignal): Promise<SubagentCheckpointDecision> {
+    return new Promise((resolve, reject) => {
+      const abortError = () => Object.assign(new Error("cancelled"), { name: "AbortError" });
+      if (signal.aborted) { reject(abortError()); return; }
+      const prompts = session.subagentCheckpoints ?? (session.subagentCheckpoints = new Map());
+      const prompt: SubagentCheckpointPrompt = { id: `sck_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, ...request };
+      const close = () => {
+        prompts.delete(prompt.id);
+        signal.removeEventListener("abort", onAbort);
+        this._postSubagentCheckpoint(convId, null, prompt.id);
+      };
+      const onAbort = () => { close(); reject(abortError()); };
+      prompts.set(prompt.id, { prompt, write, resolve: (decision: SubagentCheckpointDecision) => { close(); resolve(decision); } });
+      signal.addEventListener("abort", onAbort, { once: true });
+      this._postSubagentCheckpoint(convId, prompt);
+      void this._focusConversation(convId).catch(error => logError("subagent.checkpoint-focus", error, { conversationId: convId }));
+    });
+  }
+
+  /** Show the chat view on a conversation that needs the user. */
+  private async _focusConversation(convId: string): Promise<void> {
+    if (this._disposed) return;
+    await vscode.commands.executeCommand("ocursor.chatView.focus");
+    if (this._activeId !== convId && this._store.has(convId)) await this._selectConversation(convId);
+  }
+
+  private async _resolveSubagentCheckpoint(convId: string | undefined, promptId: unknown, decision: { choice?: unknown; model?: string; account?: string }): Promise<void> {
+    const session = convId ? this._sessions.get(convId) : undefined;
+    const entry = typeof promptId === "string" ? session?.subagentCheckpoints?.get(promptId) : undefined;
+    if (!convId || !entry || entry.prompt.busy) return;
+    if (decision.choice === "skip") { entry.resolve({ action: "skip" }); return; }
+    if (decision.choice === "cancel") { entry.resolve({ action: "cancel" }); return; }
+    if (decision.choice !== "checkpoint") return;
+    entry.prompt = { ...entry.prompt, busy: true, error: undefined };
+    this._postSubagentCheckpoint(convId, entry.prompt);
+    let result: { record?: CheckpointRecord; error?: string };
+    try {
+      result = await entry.write({ model: decision.model, account: decision.account });
+    } catch (error) {
+      result = { error: error instanceof Error ? error.message : String(error) };
+    }
+    // The run stopped meanwhile; its abort already closed the box.
+    if (session?.subagentCheckpoints?.get(entry.prompt.id) !== entry) return;
+    if (result.record) { entry.resolve({ action: "checkpoint", record: result.record }); return; }
+    entry.prompt = { ...entry.prompt, busy: false, error: result.error ?? "The checkpoint could not be written." };
+    this._postSubagentCheckpoint(convId, entry.prompt);
+  }
+
   /**
    * Validate an account choice from the webview: "" = Auto, a connected account
    * id = pin, anything else (absent, unknown) = leave the chat's choice alone.
@@ -1902,6 +1966,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
   private _postCheckpointPrompts(): void {
     for (const [convId, entry] of this._checkpointPrompts) this._view?.webview.postMessage({ type: "checkpointPrompt", convId, prompt: entry.prompt });
+    for (const [convId, session] of this._sessions) {
+      for (const entry of session.subagentCheckpoints?.values() ?? []) this._postSubagentCheckpoint(convId, entry.prompt);
+    }
   }
 
   private _openCheckpointPrompt(convId: string, entry: CheckpointCard): void {
@@ -3418,6 +3485,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         stopSignal: session.stopSignal,
         accountSwitchCheckpoints: features.coldStartCheckpoints !== false,
         waitForCheckpointDecision: (info, decisionSignal) => this._waitForCheckpointDecision(convId, info, decisionSignal),
+        waitForSubagentCheckpointDecision: features.coldStartCheckpoints === false ? undefined
+          : (request, write, decisionSignal) => this._waitForSubagentCheckpointDecision(convId, session, request, write, decisionSignal),
         // Note: modelId (not prov.model — that's the gguf basename for llama.cpp).
         contextTokens: this._contextTokensFor(modelId, modelKind),
         modelParams: optionsToParams(this.featureStore.optionsFor(prov.model, modelKind)),

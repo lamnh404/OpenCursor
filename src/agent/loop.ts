@@ -47,7 +47,7 @@ import { mcpManager, formatMcpToolResult } from "../integrations/mcpClient";
 import { firstMcpImage } from "../integrations/mcpContent";
 import type { AgentEvent, Attachment, ChatReasoning, Mode, ResponsesReasoning, Step, ToolCall, ToolSchema } from "./types";
 import type { SubagentDef } from "../stores/featureStore";
-import type { RunAgentOptions, StopSignal } from "./loopTypes";
+import type { RunAgentOptions, StopSignal, SubagentCheckpointDecision, SubagentCheckpointRequest } from "./loopTypes";
 import { buildTeamsBlock, findSubagentByName, resolveTeamSubagents } from "./teams";
 import {
 	streamPolicyFor,
@@ -61,7 +61,8 @@ import { planRelativePath } from "../shared/planPath";
 import { resolveToolName, validateToolInput } from "./toolValidation";
 import { VerificationLedger } from "./verification";
 import type { Collaborator } from "./collaborationState";
-import { CHECKPOINT_INSTRUCTION, CHECKPOINT_MAX_TOKENS, IDLE_CHECKPOINT_MIN_TOKENS, cacheTtlMs, isCacheCold, writeCheckpointFile, type CheckpointRecord, type ContinuationReason } from "./checkpoint";
+import { CHECKPOINT_INSTRUCTION, CHECKPOINT_MAX_TOKENS, IDLE_CHECKPOINT_MIN_TOKENS, SUBAGENT_RESUME_PROMPT_MIN_TOKENS, cacheTtlMs, checkpointResumeHistory, isCacheCold, readCheckpoint, writeCheckpointFile, type CheckpointRecord, type ContinuationReason } from "./checkpoint";
+import type { ContextState } from "./contextState";
 import { QuotaGuard } from "./quotaGuard";
 import { withExecutionProfile, configuredExecutionProfile, assertExecutionPath, currentExecutionProfile } from "./execution";
 import { disposeBrowserSession } from "./tools/browser";
@@ -567,6 +568,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	const roster = teamRoster?.length ? teamRoster : customSubagents;
 	const background = new BackgroundTasks();
 	const activeAgents = new Map<string, { abort: AbortController; promise: Promise<void> }>();
+	// Collaborators whose resume waits on the user's checkpoint decision.
+	const decidingAgents = new Set<string>();
 	let childSequence = 0;
 	const started = Date.now();
 	const instructionFingerprints = new Set<string>();
@@ -701,14 +704,11 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			if (taskOpts?.fileAttachments?.length) {
 				subPrompt = `${subPrompt}\n\n<attached_files>\n${taskOpts.fileAttachments.join("\n")}\n</attached_files>`;
 			}
-			const taskKey = createHash("sha256").update(JSON.stringify([subPrompt.trim(), subModel, subReadonly, subagentName])).digest("hex");
+			// A resume targets one collaborator; the same message sent to two of them is not a duplicate.
+			const taskKey = createHash("sha256").update(JSON.stringify([resumed?.id ?? "", subPrompt.trim(), subModel, subReadonly, subagentName])).digest("hex");
 			const duplicate = background.findActive(taskKey);
 			if (duplicate) return `Task ${duplicate} is already running. Its result will be delivered automatically; continue independent work.`;
 			if (activeAgents.size >= background.limit) return `error: ${background.limit} collaborators are already running. Continue independent work or wait for a result.`;
-			const childId = resumed?.id ?? callId ?? `task_${Date.now()}_${++childSequence}`;
-			const collaborator: Collaborator = resumed ?? { id: childId, title: taskOpts?.description || subagentName || "subagent", type: subagentName, model: subModel, readonly: subReadonly, status: "running", history: taskOpts?.fork ? structuredClone(persistedHistory) : [], mailbox: [], updatedAt: Date.now() };
-			if (!resumed) collaborators.push(collaborator);
-			collaborator.status = "running"; collaborator.model = subModel; collaborator.readonly = subReadonly;
 			const parentRequests = persistedHistory.filter((s): s is Extract<Step, { kind: "user" }> => s.kind === "user" && !s.synthetic).map((s, i) => `User request ${i + 1}:\n${s.text}`).join("\n\n");
 			const parentSummary = history.find(s => s.kind === "user" && s.synthetic && s.text.startsWith("Earlier conversation summary"));
 			const inheritedContext = {
@@ -716,6 +716,118 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				userRequests: parentRequests,
 				summary: parentSummary?.kind === "user" ? clip(parentSummary.text, 4000) : undefined,
 			};
+			/**
+			 * Write a collaborator's checkpoint outside its run, with the model and
+			 * account the user picked (defaults: its own model and account).
+			 */
+			const writeSubagentCheckpoint = async (agent: Collaborator, cardId: string | undefined, pick: { model?: string; account?: string }, reason: ContinuationReason, sig: AbortSignal): Promise<{ record?: CheckpointRecord; error?: string }> => {
+				if (!opts.checkpointDir) return { error: "This conversation has no checkpoint directory." };
+				const writerModel = pick.model || agent.model;
+				const resolved = opts.resolveModelOptions ? await opts.resolveModelOptions(writerModel) : undefined;
+				const config = resolved ?? (writerModel === model ? { contextTokens, maxTokens, sampling, modelParams } : {});
+				const kind = "oauthKind" in config ? config.oauthKind : oauthKind;
+				const pin = pick.account !== undefined ? pick.account || undefined : agent.oauthAccountId ?? oauthAccountId;
+				// Only an unchanged writer can hit the collaborator's cache; a picked one is used as picked.
+				const ownWriter = pick.model === undefined && pick.account === undefined;
+				const state: ContextState = {};
+				let error: string | undefined;
+				await runAgent({
+					workspaceRoot: getWorkspaceRoot(),
+					executionProfile: currentExecutionProfile(),
+					checkpointOnly: true,
+					checkpointReason: reason,
+					checkpointDir: opts.checkpointDir,
+					isSubagent: true,
+					agentId: agent.id,
+					apiBaseUrl: config.apiBaseUrl !== undefined ? config.apiBaseUrl : apiBaseUrl,
+					apiKey: config.apiKey !== undefined ? config.apiKey : apiKey,
+					apiKeyPool: "apiKeyPool" in config ? config.apiKeyPool : apiKeyPool,
+					model: config.model ?? stripScope(writerModel),
+					anthropic: config.anthropic !== undefined ? config.anthropic : anthropic,
+					oauthKind: kind,
+					oauthAccountId: kind && pin?.startsWith(`${kind}:`) ? pin : undefined,
+					servingAccount: ownWriter ? agent.servingAccount : undefined,
+					maxTokens: config.maxTokens,
+					contextTokens: config.contextTokens,
+					modelParams: config.modelParams,
+					sampling: config.sampling,
+					mode: agent.readonly ? "ask" : "agent",
+					prompt: "",
+					history: agent.history,
+					contextState: state,
+					promptCacheKey: `${opts.promptCacheKey ?? shellSessionKey}/task/${agent.id}`,
+					systemPromptOverride: subSystemOverride,
+					inheritedContext,
+					enableFileReading,
+					enableTerminalSuggestions,
+					enableWorkspaceContext,
+					enableWebSearch: webSearchEnabled,
+					enableWebFetch: webFetchEnabled,
+					signal: sig,
+					emit: (event) => {
+						if (event.type === "checkpoint" && event.status === "failed") error = event.error;
+						if (event.type === "usage") emit({ ...event, model: event.model ?? writerModel, source: "summary" });
+						if (cardId && event.type === "checkpoint") emit({ type: "subagent-event", callId: cardId, event });
+					},
+				});
+				const record = state.savedCheckpoint;
+				if (!record) return { error: error ?? "The checkpoint could not be written." };
+				agent.checkpoint = record.path;
+				agent.checkpointAt = record.at;
+				return { record };
+			};
+			const askSubagentCheckpoint = (agent: Collaborator, kind: SubagentCheckpointRequest["kind"], cardId: string | undefined, reason: ContinuationReason, sig: AbortSignal): Promise<SubagentCheckpointDecision> => opts.waitForSubagentCheckpointDecision!({
+				agentId: agent.id, callId: cardId, title: agent.title, kind,
+				tokens: agent.lastPromptTokens ?? stepsTokens(agent.history),
+				model: agent.model, account: agent.oauthAccountId ?? oauthAccountId ?? "",
+			}, pick => writeSubagentCheckpoint(agent, cardId, pick, reason, sig), sig);
+			/**
+			 * A resume past the collaborator's cache lifetime starts from its
+			 * checkpoint. Without one, the user decides who writes one, whether to
+			 * replay the history uncached, or to cancel the resume.
+			 */
+			const prepareResume = async (agent: Collaborator, cardId: string | undefined, sig: AbortSignal): Promise<"run" | "cancel"> => {
+				if (!isCacheCold(agent.lastPromptAt ?? agent.updatedAt, agent.cacheTtlMs ?? cacheTtlMs(oauthKind))) return "run";
+				const startFrom = async (path: string): Promise<boolean> => {
+					const text = await readCheckpoint(path);
+					if (!text?.trim()) return false;
+					agent.history = checkpointResumeHistory(agent.history, path, text);
+					agent.historyFromCheckpoint = path;
+					agent.lastPromptTokens = undefined;
+					return true;
+				};
+				// A checkpoint older than the agent's last request misses later work.
+				const usable = agent.checkpoint && agent.checkpoint !== agent.historyFromCheckpoint && (agent.checkpointAt ?? 0) >= (agent.lastPromptAt ?? 0);
+				if (usable && await startFrom(agent.checkpoint!)) return "run";
+				if (agent.replayAccepted) { agent.replayAccepted = undefined; return "run"; }
+				if (!opts.waitForSubagentCheckpointDecision || !opts.checkpointDir) return "run";
+				if ((agent.lastPromptTokens ?? stepsTokens(agent.history)) < SUBAGENT_RESUME_PROMPT_MIN_TOKENS) return "run";
+				const decision = await askSubagentCheckpoint(agent, "resume-cold", cardId, "idle", sig);
+				if (decision.action === "cancel") return "cancel";
+				if (decision.action === "checkpoint") await startFrom(decision.record.path);
+				return "run";
+			};
+			if (resumed && !autoResumed) {
+				if (decidingAgents.has(resumed.id)) return `Collaborator ${resumed.id} is waiting for the user to decide how it resumes. Continue independent work.`;
+				decidingAgents.add(resumed.id);
+				let start: "run" | "cancel";
+				try {
+					start = await prepareResume(resumed, callId, subSignal ?? signal);
+				} catch (error) {
+					if ((subSignal ?? signal).aborted) return "(subagent cancelled)";
+					throw error;
+				} finally {
+					decidingAgents.delete(resumed.id);
+				}
+				if ((subSignal ?? signal).aborted) return "(subagent cancelled)";
+				if (start === "cancel") {
+					return `The user deliberately cancelled resuming collaborator ${resumed.id} (${resumed.title}) instead of replaying its history uncached. Its saved history and status are unchanged; it did not run. Decide what to do next: resume it later, do the remaining work another way, or drop it.`;
+				}
+			}
+			const childId = resumed?.id ?? callId ?? `task_${Date.now()}_${++childSequence}`;
+			const collaborator: Collaborator = resumed ?? { id: childId, title: taskOpts?.description || subagentName || "subagent", type: subagentName, model: subModel, readonly: subReadonly, status: "running", history: taskOpts?.fork ? structuredClone(persistedHistory) : [], mailbox: [], updatedAt: Date.now() };
+			if (!resumed) collaborators.push(collaborator);
+			collaborator.status = "running"; collaborator.model = subModel; collaborator.readonly = subReadonly;
 			const resolvedChild = opts.resolveModelOptions ? await opts.resolveModelOptions(subModel) : undefined;
 			const childConfig = resolvedChild ?? (subModel === model ? { contextTokens, maxTokens, sampling, modelParams } : {});
 			const childBareModel = childConfig.model ?? stripScope(subModel);
@@ -744,6 +856,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			let finalText = "";
 			let childError = "";
 			let childPauseReason = "";
+			let pauseWhy = "";
+			let unwrittenPause: ContinuationReason | undefined;
 			const childReport = () => childAC.signal.aborted ? "(subagent cancelled)"
 				: childError ? `(subagent failed: ${childError})`
 					: childPauseReason ? `(subagent ${childPauseReason}; work is incomplete)${finalText ? `\n${finalText}` : ""}`
@@ -814,10 +928,19 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				checkpointDir: opts.checkpointDir,
 				servingAccount: collaborator.servingAccount ?? servingAccount,
 				onServingAccount: (accountId) => { collaborator.servingAccount = accountId; },
+				onPromptCache: (cache) => {
+					collaborator.lastPromptAt = cache.at;
+					collaborator.lastPromptTokens = cache.tokens;
+					collaborator.cacheTtlMs = cache.ttlMs;
+				},
 				stopSignal,
-				onQuotaGuardPause: (record, why) => {
-					childPauseReason = `${why ?? `paused by the ${quotaGuard?.percent ?? ""}% quota rule`}${record ? `; checkpoint ${record.path}` : ""}`;
-					if (record) collaborator.checkpoint = record.path;
+				onQuotaGuardPause: (record, why, reason) => {
+					pauseWhy = why ?? `paused by the ${quotaGuard?.percent ?? ""}% quota rule`;
+					childPauseReason = `${pauseWhy}${record ? `; checkpoint ${record.path}` : ""}`;
+					if (record) {
+						collaborator.checkpoint = record.path;
+						collaborator.checkpointAt = record.at;
+					} else unwrittenPause = reason ?? "quota-guard";
 				},
 				inheritedContext,
 				// Nested Task disabled; child still needs hooks for compaction etc.
@@ -834,6 +957,18 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 					// UI stream only — not parent history. Coalesced via parent emit.
 					if (callId) emit({ type: "subagent-event", callId, event: e });
 				},
+			}).then(async () => {
+				// The pause could not write its checkpoint (usually the quota itself refused it): the user picks who writes it.
+				if (!unwrittenPause || !opts.waitForSubagentCheckpointDecision || !opts.checkpointDir || childAC.signal.aborted) return;
+				const decision = await askSubagentCheckpoint(collaborator, "pause-failed", callId, unwrittenPause, childAC.signal).catch((error) => {
+					if (!childAC.signal.aborted) logError("subagent.checkpoint-decision", error, { subagent: collaborator.id });
+					return undefined;
+				});
+				if (decision?.action === "checkpoint") childPauseReason = `${pauseWhy}; checkpoint ${decision.record.path}`;
+				else if (decision?.action === "skip") {
+					collaborator.replayAccepted = true;
+					childPauseReason = `${pauseWhy}; the user chose to continue without a checkpoint, so resuming replays its saved history`;
+				}
 			}).finally(() => {
 				collaborator.status = childAC.signal.aborted || childPauseReason ? "interrupted" : childError ? "failed" : "completed";
 				collaborator.result = childReport(); collaborator.updatedAt = Date.now(); activeAgents.delete(childId);
@@ -1063,7 +1198,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	const writeCheckpoint = async (reason: ContinuationReason, options?: { accountId?: string }): Promise<CheckpointRecord | undefined> => {
 		if (!opts.checkpointDir || !history.length) return undefined;
 		// A subagent's checkpoint is its parent's business; only the conversation's own shows a box.
-		const report = (event: Omit<Extract<AgentEvent, { type: "checkpoint" }>, "type" | "reason">) => { if (!isSubagent) emit({ type: "checkpoint", reason, ...event }); };
+		// A checkpoint-only writer reports to whoever started it, never into a parent's transcript.
+		const report = (event: Omit<Extract<AgentEvent, { type: "checkpoint" }>, "type" | "reason">) => { if (!isSubagent || opts.checkpointOnly) emit({ type: "checkpoint", reason, ...event }); };
 		report({ status: "running" });
 		let text = "";
 		try {
@@ -1481,7 +1617,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 					emitSettled("cancelled");
 					return;
 				}
-				if (isSubagent) opts.onQuotaGuardPause?.(record, `stopped for ${what}`);
+				if (isSubagent) opts.onQuotaGuardPause?.(record, `stopped for ${what}`, requested);
 				else if (record && opts.contextState) opts.contextState.savedCheckpoint = record;
 				finalText = endWith(isSubagent
 					? `Stopped for ${what}.${record ? ` Checkpoint: ${record.path}` : unwrittenNote}`
@@ -1772,6 +1908,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 										opts.contextState.accountCache = { ...opts.contextState.accountCache, [served]: { at: Date.now(), ttlMs: cacheTtlMs(oauthKind), steps: persistedHistory.length, tokens: lastPrompt } };
 									}
 								}
+								if (lastPrompt && isSubagent) opts.onPromptCache?.({ at: Date.now(), tokens: lastPrompt, ttlMs: cacheTtlMs(oauthKind) });
 								if (lastPrompt && requestTokenEstimate > 0) {
 									promptTokenRatio = Math.max(1, lastPrompt / requestTokenEstimate);
 									if (opts.contextState) {

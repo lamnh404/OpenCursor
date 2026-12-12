@@ -61,6 +61,25 @@ export interface CheckpointPrompt {
   error?: string;
 }
 
+/**
+ * A subagent waiting on a checkpoint decision, shown in red inside its Task
+ * card. `pause-failed`: its checkpoint could not be written when it paused.
+ * `resume-cold`: a resume would replay its whole history uncached.
+ */
+export interface SubagentCheckpointPrompt {
+  id: string;
+  agentId: string;
+  callId?: string;
+  title: string;
+  kind: "pause-failed" | "resume-cold";
+  tokens: number;
+  model: string;
+  account: string;
+  error?: string;
+  /** A checkpoint is being written for it. */
+  busy?: boolean;
+}
+
 export interface ChatWorkspaceState {
   openTabs: string[];
   drafts: Record<string, { text: string; attachments: Attachment[] }>;

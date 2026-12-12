@@ -1516,6 +1516,114 @@ describe("persistent collaborators, steering and goal evidence", () => {
     expectFinished(second.events, "Follow-up recorded.", 7);
   });
 
+  it("resumes two paused collaborators sent the same message instead of treating the second as a duplicate", async () => {
+    const paused = (id: string, evidence: string) => ({ id, title: id, model: "test-model", readonly: true, status: "interrupted" as const,
+      history: [{ kind: "user" as const, text: `Remake ${id}` }, { kind: "assistant" as const, calls: [], text: evidence }], mailbox: [], updatedAt: 1 });
+    const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [paused("home-03", "03 half done"), paused("home-04", "04 half done")] };
+    const message = "Quota reset. Continue your task from where you stopped.";
+    const { history } = await run([
+      toolTurn(
+        call("Task", { prompt: message, description: "Resume 03", resume: "home-03", run_in_background: true }, "resume-03"),
+        call("Task", { prompt: message, description: "Resume 04", resume: "home-04", run_in_background: true }, "resume-04"),
+      ),
+      answer("03 finished."),
+      answer("04 finished."),
+      answer("Both resumed."),
+    ], { contextState, promptCacheKey: "homes" });
+    const outputs = history.filter(step => step.kind === "tool-result").map(step => step.kind === "tool-result" ? step.output : "");
+    expect(outputs.join("\n")).not.toContain("already running");
+    expect(fixture.requests.map(r => r.promptCacheKey).filter(key => key?.includes("/task/")).sort()).toEqual(["homes/task/home-03", "homes/task/home-04"]);
+  });
+
+  describe("resuming a collaborator after its prompt cache expired", () => {
+    const tempDir = () => fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-resume-"));
+    const longAgo = Date.now() - 2 * 3_600_000;
+    const cold = (extra: Partial<import("./collaborationState").Collaborator> = {}) => ({
+      id: "home-04", title: "Remake home 04", model: "test-model", readonly: true, status: "interrupted" as const,
+      history: [{ kind: "user" as const, text: "Remake 04.png" }, { kind: "assistant" as const, calls: [], text: "Painted the walls; furniture next." }],
+      mailbox: [], updatedAt: longAgo, lastPromptAt: longAgo, lastPromptTokens: 90_000, cacheTtlMs: 3_600_000, ...extra,
+    });
+    const resume = (id = "resume") => toolTurn(call("Task", { prompt: "Quota reset. Continue.", description: "Resume 04", resume: "home-04" }, id));
+    const childRequest = () => fixture.requests.find(r => r.promptCacheKey === "homes/task/home-04" && !JSON.stringify(r.messages).includes("Write a continuation checkpoint"));
+
+    it("starts from a checkpoint written after its last request instead of replaying the history", async () => {
+      const dir = await tempDir();
+      const file = nodePath.join(dir, "04.md");
+      await fsp.writeFile(file, "## Goal\nRemake 04\n## Progress\nWalls painted");
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold({ checkpoint: file, checkpointAt: longAgo + 1 })] };
+      const waitForSubagentCheckpointDecision = vi.fn();
+      await run([resume(), answer("04 finished."), answer("Done.")], { contextState, promptCacheKey: "homes", checkpointDir: dir, waitForSubagentCheckpointDecision });
+      const sent = JSON.stringify(childRequest()?.messages);
+      expect(sent).toContain("Walls painted");
+      expect(sent).not.toContain("furniture next");
+      expect(waitForSubagentCheckpointDecision).not.toHaveBeenCalled();
+      expect(contextState.agents![0].historyFromCheckpoint).toBe(file);
+    });
+
+    it("asks before replaying an uncached history, and reports a cancelled resume to the parent", async () => {
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold()] };
+      const waitForSubagentCheckpointDecision = vi.fn(async () => ({ action: "cancel" as const }));
+      const { history } = await run([resume(), answer("Left 04 paused.")], { contextState, promptCacheKey: "homes", checkpointDir: await tempDir(), waitForSubagentCheckpointDecision });
+      expect(waitForSubagentCheckpointDecision).toHaveBeenCalledWith(expect.objectContaining({ kind: "resume-cold", agentId: "home-04", callId: "resume", tokens: 90_000 }), expect.any(Function), expect.anything());
+      expect(childRequest()).toBeUndefined();
+      expect(history).toContainEqual(expect.objectContaining({ kind: "tool-result", callId: "resume", output: expect.stringContaining("deliberately cancelled") }));
+      expect(contextState.agents![0]).toMatchObject({ status: "interrupted", history: cold().history });
+    });
+
+    it("writes the checkpoint with the picked model and starts from it", async () => {
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold()] };
+      const waitForSubagentCheckpointDecision = vi.fn(async (_request: unknown, write: import("./loopTypes").SubagentCheckpointWriter) => {
+        const { record } = await write({ model: "writer-model" });
+        return { action: "checkpoint" as const, record: record! };
+      });
+      // The writer runs before the child: Task call, writer, child, parent.
+      await run([
+        resume(),
+        request => { expect(request.model).toBe("writer-model"); return answer("## Goal\nRemake 04\n## Progress\nWalls painted"); },
+        answer("04 finished."),
+        answer("Done."),
+      ], { contextState, promptCacheKey: "homes", checkpointDir: await tempDir(), waitForSubagentCheckpointDecision });
+      const sent = JSON.stringify(childRequest()?.messages);
+      expect(sent).toContain("Walls painted");
+      expect(sent).not.toContain("furniture next");
+      expect(contextState.agents![0].checkpoint).toMatch(/agent-home-04\.md$/);
+    });
+
+    it("replays the saved history when the user skips the checkpoint", async () => {
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold()] };
+      const waitForSubagentCheckpointDecision = vi.fn(async () => ({ action: "skip" as const }));
+      await run([resume(), answer("04 finished."), answer("Done.")], { contextState, promptCacheKey: "homes", checkpointDir: await tempDir(), waitForSubagentCheckpointDecision });
+      expect(JSON.stringify(childRequest()?.messages)).toContain("furniture next");
+    });
+
+    it("does not ask while the collaborator's cache is still warm", async () => {
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold({ lastPromptAt: Date.now() - 60_000, updatedAt: Date.now() })] };
+      const waitForSubagentCheckpointDecision = vi.fn();
+      await run([resume(), answer("04 finished."), answer("Done.")], { contextState, promptCacheKey: "homes", checkpointDir: await tempDir(), waitForSubagentCheckpointDecision });
+      expect(waitForSubagentCheckpointDecision).not.toHaveBeenCalled();
+      expect(JSON.stringify(childRequest()?.messages)).toContain("furniture next");
+    });
+
+    it("asks who writes a checkpoint that failed when the subagent paused, and resumes from it later", async () => {
+      const guard = new QuotaGuard({ percent: 2, fetchLimits: async () => [] });
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = {};
+      const waitForSubagentCheckpointDecision = vi.fn(async (_request: unknown, write: import("./loopTypes").SubagentCheckpointWriter) => {
+        const { record } = await write({ model: "writer-model" });
+        return { action: "checkpoint" as const, record: record! };
+      });
+      const { history } = await run([
+        toolTurn(call("Task", { prompt: "Inspect worker.ts", description: "Inspect" }, "child")),
+        () => { guard.tripped = { percent: 1, label: "Session (5h)", resetAt: Date.now() + 60_000 }; return toolTurn(call("Read", { path: "worker.ts" }, "child-read")); },
+        () => { throw new Error("429: rate limited"); },
+        request => { expect(request.model).toBe("writer-model"); return answer("## Goal\nInspect worker.ts"); },
+        answer("## Goal\nParent work"),
+      ], { quotaGuard: guard, checkpointDir: await tempDir(), contextState, waitForQuotaReset: vi.fn(async () => "timer" as const), waitForSubagentCheckpointDecision });
+      expect(waitForSubagentCheckpointDecision).toHaveBeenCalledWith(expect.objectContaining({ kind: "pause-failed", agentId: "child", callId: "child" }), expect.any(Function), expect.anything());
+      expect(contextState.agents![0].checkpoint).toMatch(/agent-child\.md$/);
+      expect(history).toContainEqual(expect.objectContaining({ callId: "child", output: expect.stringContaining("checkpoint") }));
+    });
+  });
+
   it("queues a message for an idle collaborator without silently starting another run", async () => {
     const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [{ id: "saved-agent", title: "Review", model: "test-model", readonly: true,
       status: "running", history: [{ kind: "assistant", calls: [], text: "Previous evidence" }], mailbox: [], updatedAt: 1 }] };

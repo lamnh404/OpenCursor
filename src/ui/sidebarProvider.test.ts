@@ -1573,6 +1573,39 @@ describe("host-owned transcripts and model output edits", () => {
     expect((s as RunSession).compactionWaiters?.size).toBe(0);
   });
 
+  it("surfaces a subagent's checkpoint decision, keeps it open when writing fails, and resolves it", async () => {
+    const { host, a } = await fixture();
+    const s = session();
+    host._sessions.set(a.id, s);
+    host._activeId = a.id;
+    host._view = { webview: { postMessage: vi.fn() } };
+    const record = { path: "/ck/agent-home-04.md", at: 1, reason: "idle" };
+    const write = vi.fn().mockResolvedValueOnce({ error: "HTTP 503" }).mockResolvedValueOnce({ record });
+    const request = { agentId: "home-04", callId: "t4", title: "Remake home 04", kind: "resume-cold" as const, tokens: 90_000, model: "m", account: "" };
+    const decision = host._waitForSubagentCheckpointDecision(a.id, s, request, write, s.abort.signal);
+    const posted = () => host._view.webview.postMessage.mock.calls.map((c: any[]) => c[0]).filter((m: any) => m.type === "subagentCheckpointPrompt");
+    const id = posted()[0].prompt.id;
+    expect(posted()[0].prompt).toMatchObject(request);
+
+    await host._resolveSubagentCheckpoint(a.id, id, { choice: "checkpoint", model: "writer" });
+    expect(write).toHaveBeenCalledWith({ model: "writer", account: undefined });
+    expect(posted().at(-1).prompt).toMatchObject({ busy: false, error: "HTTP 503" });
+
+    await host._resolveSubagentCheckpoint(a.id, id, { choice: "checkpoint" });
+    await expect(decision).resolves.toEqual({ action: "checkpoint", record });
+    expect(posted().at(-1)).toEqual({ type: "subagentCheckpointPrompt", convId: a.id, id });
+    expect((s as RunSession).subagentCheckpoints?.size).toBe(0);
+
+    const cancelled = host._waitForSubagentCheckpointDecision(a.id, s, request, write, s.abort.signal);
+    await host._resolveSubagentCheckpoint(a.id, posted().at(-1).prompt.id, { choice: "cancel" });
+    await expect(cancelled).resolves.toEqual({ action: "cancel" });
+
+    const stopped = host._waitForSubagentCheckpointDecision(a.id, s, request, write, s.abort.signal);
+    s.abort.abort();
+    await expect(stopped).rejects.toMatchObject({ name: "AbortError" });
+    expect((s as RunSession).subagentCheckpoints?.size).toBe(0);
+  });
+
   it("pauses at the next boundary, blocks there, and resumes", async () => {
     const { host, a } = await fixture();
     const s = session();

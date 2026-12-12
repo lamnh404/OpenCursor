@@ -1123,6 +1123,39 @@ describe("production chat application lifecycle", () => {
     expect(card()).toBeNull();
   });
 
+  it("lists subagents waiting on a checkpoint in a red box with their names and choices", () => {
+    const opus = "__oauth__:claude-code::claude-opus-5-5", gemini = "__oauth__:antigravity::gemini-4-argon-high";
+    initial({ activeId: "A", selectedModel: opus });
+    message({ type: "modelsFetched", models: [opus, gemini], modelList: [
+      { id: opus, name: "Claude Opus 5.5", kind: "claude-code", providerName: "Claude Code", options: [] },
+      { id: gemini, name: "Gemini 4 Argon (High)", kind: "antigravity", providerName: "Google Antigravity", options: [] },
+    ] });
+    const box = () => container.querySelector<HTMLElement>(".subagent-checkpoint-box");
+    const rows = () => [...container.querySelectorAll<HTMLElement>(".subagent-checkpoint-row")];
+    const labels = (row: HTMLElement) => [...row.querySelectorAll<HTMLButtonElement>("button.ap-btn")].map(button => button.textContent);
+    const base = { model: opus, account: "", tokens: 90_000 };
+    expect(box()).toBeNull();
+
+    message({ type: "subagentCheckpointPrompt", convId: "A", prompt: { ...base, id: "p1", agentId: "home-04", title: "Remake home 04", kind: "pause-failed" } });
+    message({ type: "subagentCheckpointPrompt", convId: "A", prompt: { ...base, id: "p2", agentId: "home-07", callId: "t7", title: "Remake home 07", kind: "resume-cold" } });
+    expect(box()!.textContent).toContain("2 subagents need a checkpoint decision");
+    expect(rows().map(row => row.querySelector("strong")!.textContent)).toEqual(["Remake home 04", "Remake home 07"]);
+    expect(labels(rows()[0])).toEqual(["Create checkpoint", "Skip checkpoint", "Cancel"]);
+    expect(labels(rows()[1])).toEqual(["Create checkpoint", "Skip checkpoint and continue", "Cancel resume"]);
+
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => rows()[1].querySelector<HTMLElement>(".model-select")!.click());
+    act(() => Array.from(document.body.querySelectorAll<HTMLElement>(".model-picker .model-item")).find(el => el.textContent?.includes("Gemini 4 Argon (High)"))!.click());
+    act(() => [...rows()[1].querySelectorAll<HTMLButtonElement>("button.ap-btn")][0].click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "subagentCheckpointDecision", convId: "A", id: "p2", choice: "checkpoint", model: gemini });
+    act(() => [...rows()[0].querySelectorAll<HTMLButtonElement>("button.ap-btn")][2].click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "subagentCheckpointDecision", convId: "A", id: "p1", choice: "cancel" });
+
+    message({ type: "subagentCheckpointPrompt", convId: "A", id: "p1" });
+    message({ type: "subagentCheckpointPrompt", convId: "A", id: "p2" });
+    expect(box()).toBeNull();
+  });
+
   it("asks the host for a checkpoint of the open conversation", () => {
     initial({ activeId: "A" });
     vi.mocked(vscode.postMessage).mockClear();

@@ -24,6 +24,16 @@ export interface Collaborator {
   result?: string;
   /** Latest checkpoint file written for this collaborator (quota guard). */
   checkpoint?: string;
+  /** When `checkpoint` was written; a request after it makes the checkpoint stale. */
+  checkpointAt?: number;
+  /** Checkpoint the current `history` was rebuilt from; it cannot shrink the history again. */
+  historyFromCheckpoint?: string;
+  /** The user chose to go on without a checkpoint; the next resume replays the history without asking again. */
+  replayAccepted?: boolean;
+  /** Prompt-cache state of the collaborator's last request, for cold-resume decisions. */
+  lastPromptAt?: number;
+  lastPromptTokens?: number;
+  cacheTtlMs?: number;
   updatedAt: number;
 }
 export interface AgentControlRequest { action: "list" | "message" | "followup" | "interrupt" | "wait"; id?: string; message?: string; timeout_ms?: number; callId?: string }

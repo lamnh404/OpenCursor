@@ -173,6 +173,16 @@ function firstRequest(history: Step[]): string | undefined {
   return first?.kind === "user" ? first.text : undefined;
 }
 
+/** A resumed subagent with no usable checkpoint asks before replaying a history at least this large uncached. */
+export const SUBAGENT_RESUME_PROMPT_MIN_TOKENS = 20_000;
+
+/** A paused subagent's history shrinks to its task and its checkpoint, so resuming it starts small. */
+export function checkpointResumeHistory(history: Step[], checkpointPath: string, checkpoint: string): Step[] {
+  const task = firstRequest(history);
+  const clipped = task && task.length > 6000 ? `${task.slice(0, 6000)}\n… [task text truncated]` : task;
+  return [{ kind: "user", text: `${clipped ? `Your task:\n${clipped}\n\n` : ""}You were paused and your earlier work is summarized in this checkpoint (${checkpointPath}). Continue from it; verify files before editing and do not repeat completed work.\n\n<checkpoint>\n${checkpoint.trim()}\n</checkpoint>` }];
+}
+
 /**
  * Collaborators move to the continuation with their ids. A paused agent's
  * history shrinks to its own checkpoint, so resuming it starts small too.
@@ -190,12 +200,11 @@ export async function carryCollaborators(agents: Collaborator[] | undefined): Pr
         ...(agent.result ? [{ kind: "assistant" as const, text: agent.result, calls: [] }] : []),
       ];
     } else {
-      const checkpoint = agent.checkpoint ? await readCheckpoint(agent.checkpoint) : undefined;
-      history = checkpoint
-        ? [{ kind: "user", text: `${clipped ? `Your task:\n${clipped}\n\n` : ""}You were paused and your earlier work is summarized in this checkpoint (${agent.checkpoint}). Continue from it; verify files before editing and do not repeat completed work.\n\n<checkpoint>\n${checkpoint.trim()}\n</checkpoint>` }]
-        : agent.history;
+      const checkpoint = agent.checkpoint && agent.checkpoint !== agent.historyFromCheckpoint ? await readCheckpoint(agent.checkpoint) : undefined;
+      history = checkpoint ? checkpointResumeHistory(agent.history, agent.checkpoint!, checkpoint) : agent.history;
     }
-    out.push({ ...agent, status: agent.status === "running" ? "interrupted" : agent.status, history, mailbox: [...agent.mailbox], updatedAt: Date.now() });
+    out.push({ ...agent, status: agent.status === "running" ? "interrupted" : agent.status, history, mailbox: [...agent.mailbox], updatedAt: Date.now(),
+      ...(history !== agent.history && agent.status !== "completed" ? { historyFromCheckpoint: agent.checkpoint, lastPromptTokens: undefined, lastPromptAt: undefined } : {}) });
     carried.push({ id: agent.id, title: agent.title, status: agent.status === "running" ? "interrupted" : agent.status, checkpoint: agent.checkpoint });
   }
   return { agents: out, carried };

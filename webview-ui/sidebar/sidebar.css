@@ -2428,6 +2428,36 @@ button.working-head:focus-visible { outline: 1px solid var(--control-focus-borde
 	gap: var(--sp-2);
 	margin-left: auto;
 }
+.subagent-checkpoint-box {
+	margin: var(--sp-3) 0;
+	padding: var(--sp-2) var(--sp-3);
+	border: 1px solid var(--vscode-errorForeground, #f14c4c);
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 8%, transparent);
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-2);
+}
+.subagent-checkpoint-head {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	font-weight: 600;
+	color: var(--vscode-errorForeground, #f14c4c);
+}
+.subagent-checkpoint-row {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-1);
+	padding: var(--sp-2);
+	border: 1px solid color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 40%, transparent);
+	border-radius: 4px;
+}
+.subagent-checkpoint-title {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-1);
+}
 .resume-model-select {
 	font-size: 11px;
 	height: 24px;
