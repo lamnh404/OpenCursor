@@ -1130,6 +1130,7 @@ export function Composer({
   onCancel,
   pause,
   onTogglePause,
+  onCreateCheckpoint,
   initialText,
   initialAttachments,
   editing,
@@ -1177,6 +1178,8 @@ export function Composer({
   /** "pending" = pause requested, waiting for a safe boundary; "paused" = blocked there. */
   pause?: "pending" | "paused";
   onTogglePause?: () => void;
+  /** Save a checkpoint of this conversation; a running one stops at its next safe boundary. */
+  onCreateCheckpoint?: () => void;
   /** Edit mode: seed the editor with an existing message + attachments. */
   initialText?: string;
   initialAttachments?: Attachment[];
@@ -2007,6 +2010,13 @@ export function Composer({
             input.click();
           }} />
           {!editing && <ApprovalPicker policy={approvalPolicy} />}
+          {!editing && onCreateCheckpoint && (
+            <button type="button" className="attach-btn" disabled={!!isFirst} aria-label="Create checkpoint"
+              title={isRunning ? "Create checkpoint: stops after the current step and saves a summary to continue from" : "Create checkpoint: saves a summary to continue from"}
+              onClick={onCreateCheckpoint}>
+              <Icon name="history" size={15} />
+            </button>
+          )}
           {onRefineModel && (
             <RefineControl
               modelList={modelList}

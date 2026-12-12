@@ -11,6 +11,7 @@
 // host (authoritative state, runs in the background) and the webview (pure
 // renderer). Keep this DOM/React-free so it can run in the host.
 
+import type { ContinuationReason } from "../agent/checkpoint";
 import type { ToolOutcome } from "../agent/toolOutcome";
 import type { QuotaGuardNotice } from "../agent/types";
 
@@ -43,6 +44,7 @@ export type AgentEvent =
   | { type: "shell-notify"; message: string; tasks?: { id: string; title: string }[] }
   | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string; guard?: QuotaGuardNotice }
   | { type: "compaction"; status: "running" | "done" | "failed"; summary?: string; model?: string; thinkingLevel?: string; error?: string; paused?: boolean }
+  | { type: "checkpoint"; status: "running" | "done" | "failed" | "aborted"; reason: ContinuationReason; path?: string; at?: number; error?: string }
   | { type: "max-steps"; steps: number }
   | { type: "error"; message: string };
 
@@ -119,7 +121,16 @@ export interface MaxStepsBlock {
 export interface VerificationBlock { kind: "verification"; summary: import("../agent/verification").VerificationSnapshot }
 /** Guidance the user added while this run was working; the run continues with it. */
 export interface SteeringBlock { kind: "steering"; text: string; at: number }
-export type AssistantBlock = TextBlock | ThinkingBlock | ToolBlock | ErrorBlock | CompactionBlock | MaxStepsBlock | VerificationBlock | SteeringBlock;
+/** A continuation checkpoint being written, written, or failed. Aborted ones leave no block. */
+export interface CheckpointBlock {
+  kind: "checkpoint";
+  status: "running" | "done" | "failed";
+  reason: ContinuationReason;
+  path?: string;
+  at?: number;
+  error?: string;
+}
+export type AssistantBlock = TextBlock | ThinkingBlock | ToolBlock | ErrorBlock | CompactionBlock | MaxStepsBlock | VerificationBlock | SteeringBlock | CheckpointBlock;
 
 export interface UserTurn {
   role: "user";
@@ -141,8 +152,24 @@ export interface UserTurn {
 export interface ContinuationInfo {
   from: string;
   title: string;
-  reason: "quota-guard" | "idle";
+  reason: ContinuationReason;
 }
+
+/** Divider text for a continued conversation. Lives here so the webview does not bundle the agent's file access. */
+export const CONTINUATION_LABEL: Record<ContinuationReason, string> = {
+  "quota-guard": "continued after the quota reset",
+  idle: "continued after the prompt cache expired",
+  manual: "continued from a manual checkpoint",
+  "account-switch": "continued on another account",
+};
+
+/** Short cause shown on a checkpoint box. */
+export const CHECKPOINT_REASON_LABEL: Record<ContinuationReason, string> = {
+  "quota-guard": "quota rule",
+  idle: "idle",
+  manual: "manual",
+  "account-switch": "account switch",
+};
 
 // Mentions live IN the message text as full self-describing tags:
 //   <attached type="doc" title="Dodo" content="docs_dodo" />
@@ -633,6 +660,26 @@ export function applyEvent(turns: Turn[], ev: AgentEvent): Turn[] {
     return list;
   }
 
+  if (ev.type === "checkpoint") {
+    // A checkpoint is often written between runs: it joins the last reply
+    // without reopening that reply's timer.
+    const last = turns[turns.length - 1];
+    const turn: AssistantTurn = last?.role === "assistant" ? { ...last, blocks: [...last.blocks] } : { role: "assistant", blocks: [] };
+    const open = turn.blocks.findIndex(block => block.kind === "checkpoint" && block.status === "running");
+    if (ev.status === "aborted") {
+      if (open < 0) return turns;
+      turn.blocks.splice(open, 1);
+    } else {
+      const block: CheckpointBlock = {
+        kind: "checkpoint", status: ev.status, reason: ev.reason,
+        ...(ev.path ? { path: ev.path } : {}), ...(ev.at !== undefined ? { at: ev.at } : {}), ...(ev.error ? { error: ev.error } : {}),
+      };
+      if (open >= 0) turn.blocks[open] = block;
+      else turn.blocks.push(block);
+    }
+    return last?.role === "assistant" ? [...turns.slice(0, -1), turn] : [...turns, turn];
+  }
+
   if (ev.type === "max-steps") {
     const { list, turn } = ensureAssistant(turns);
     closeThinking(turn);
@@ -707,10 +754,21 @@ export function forceSettleOpenWork(turns: Turn[], reason: "cancelled" | "error"
         changed = true;
         return reason === "error" ? { kind: "error" as const, message: b.message } : null;
       }
+      if (b.kind === "checkpoint" && b.status === "running") {
+        changed = true;
+        return null;
+      }
       return b;
     }).filter((b): b is AssistantBlock => b !== null);
     return settleTurn(changed ? { ...turn, blocks } : turn, endedAt);
   });
+}
+
+/** A checkpoint still marked running in saved turns was interrupted (reload, new run); it never finished. */
+export function dropOpenCheckpoints(turns: Turn[]): Turn[] {
+  const open = (block: AssistantBlock) => block.kind === "checkpoint" && block.status === "running";
+  if (!turns.some(turn => turn.role === "assistant" && turn.blocks.some(open))) return turns;
+  return turns.map(turn => turn.role === "assistant" && turn.blocks.some(open) ? { ...turn, blocks: turn.blocks.filter(block => !open(block)) } : turn);
 }
 
 /** Clean up trailing error/cancelled markers on the active assistant turn when resuming from a checkpoint. */

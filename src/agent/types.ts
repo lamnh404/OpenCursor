@@ -135,6 +135,8 @@ export type ProviderEvent =
     cacheReadInputTokens?: number;
     /** One identity per HTTP attempt, including attempts that later fail. */
     requestId?: string;
+    /** OAuth account that served this attempt. */
+    accountId?: string;
     model?: string;
   }
   | { type: "done"; finishReason: string };
@@ -166,5 +168,6 @@ export type AgentEvent =
   | { type: "shell-notify"; message: string; tasks?: { id: string; title: string }[] }
   | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string; guard?: QuotaGuardNotice }
   | { type: "compaction"; status: "running" | "done" | "failed"; summary?: string; model?: string; thinkingLevel?: string; error?: string; paused?: boolean }
+  | { type: "checkpoint"; status: "running" | "done" | "failed" | "aborted"; reason: import("./checkpoint").ContinuationReason; path?: string; at?: number; error?: string }
   | { type: "max-steps"; steps: number }
   | { type: "error"; message: string };

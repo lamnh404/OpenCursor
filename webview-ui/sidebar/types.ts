@@ -26,6 +26,8 @@ import type {
 import type { ChatWorkspaceState, ConversationGoal, GoalStatus, QueuedMessage, ReviewTarget } from "../../src/shared/chatSession";
 import type { ApprovalPolicy } from "../../src/agent/approvalPolicy";
 export type { ApprovalPolicy } from "../../src/agent/approvalPolicy";
+import type { CheckpointPrompt } from "../../src/shared/chatSession";
+export type { CheckpointPrompt };
 export type {
   Mode,
   AgentEvent,
@@ -130,6 +132,7 @@ export type InMessage =
   | { type: "resendEstimate"; requestId: string; tokens: number; cacheWarm: boolean; changes: number; missing?: boolean }
   | { type: "steeringAccepted"; convId: string }
   | { type: "queueDraft"; convId: string; draft: { text: string; attachments: Attachment[] } }
+  | { type: "checkpointPrompt"; convId: string; prompt: CheckpointPrompt | null }
   | { type: "conversationSearchResults"; requestId: number; list: ConversationSummary[] }
   | { type: "configState"; personas: PersonaInfo[]; activePersonaId: string; hasProviders: boolean; teams?: TeamInfo[]; activeTeamIds?: string[]; refineModel?: string; oauthAccounts?: OAuthAccountChoice[]; uiPrefs?: UiPrefs; approvalPolicy?: ApprovalPolicy }
   | { type: "promptRefined"; requestId: string; text?: string; error?: string }
@@ -224,6 +227,9 @@ export type OutMessage =
   | { type: "searchFiles"; query: string; requestId: number }
   | { type: "searchMentions"; kind: MentionCategory; query: string; requestId: number }
   | { type: "openFile"; path: string; startLine?: number; endLine?: number }
+  | { type: "openCheckpoint"; path: string }
+  | { type: "createCheckpoint"; convId?: string }
+  | { type: "checkpointDecision"; convId: string; choice: "checkpoint" | "send" | "retry" | "cancel"; model?: string; account?: string }
   | { type: "openMention"; kind: MentionKind; path: string }
   | { type: "acceptChange"; path: string }
   | { type: "rejectChange"; path: string }

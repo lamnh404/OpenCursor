@@ -622,7 +622,7 @@ export function streamChat(opts: StreamChatOpts): AsyncGenerator<ProviderEvent> 
 
 function streamChatWithRetry(opts: StreamChatOpts): AsyncGenerator<ProviderEvent> {
   if (opts.oauthKind) {
-    const make = () => streamOAuthChat(opts.oauthKind!, { model: opts.model, messages: opts.messages, tools: opts.tools, maxTokens: opts.maxTokens, modelParams: opts.modelParams, sampling: opts.sampling, temperature: opts.temperature, promptCacheKey: opts.promptCacheKey, accountId: opts.oauthAccountId?.startsWith(`${opts.oauthKind}:`) ? opts.oauthAccountId : undefined, signal: opts.signal });
+    const make = () => streamOAuthChat(opts.oauthKind!, { model: opts.model, messages: opts.messages, tools: opts.tools, maxTokens: opts.maxTokens, modelParams: opts.modelParams, sampling: opts.sampling, temperature: opts.temperature, promptCacheKey: opts.promptCacheKey, accountId: opts.oauthAccountId?.startsWith(`${opts.oauthKind}:`) ? opts.oauthAccountId : undefined, preferAccountId: opts.oauthPreferAccountId, noFailover: opts.oauthNoFailover, signal: opts.signal });
     return streamWithRetry(make, opts.signal, opts.onRetry, opts.maxRetries ?? 3, opts.model);
   }
   if (opts.apiKeyPool) {

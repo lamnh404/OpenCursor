@@ -8,7 +8,7 @@
  */
 
 import { sendMessageIntent, restoreTurns, type QueuedMessage, type ConversationGoal } from "../../src/shared/chatSession";
-import { setQuestionAnswers } from "../../src/shared/turns";
+import { CHECKPOINT_REASON_LABEL, CONTINUATION_LABEL, setQuestionAnswers } from "../../src/shared/turns";
 import * as React from "react";
 import { Icon } from "../shared/icons";
 import { Select } from "../shared/Select";
@@ -28,7 +28,7 @@ import { StaggerReveal, TextSwap } from "../shared/TextTransitions";
 import { AnimatedDisclosure } from "../shared/AnimatedDisclosure";
 import { setMotionPreference, type MotionPreference } from "../shared/motionPreference";
 import { WorkflowDialog, GoalBanner, VerificationCard } from "./components/Workflow";
-import type { AgentEvent, ApprovalMode, ApprovalPolicy, ApprovalRequestInfo, AssistantBlock, AssistantTurn, Attachment, ConversationSummary, ErrorBlock, InMessage, MentionItem, Mode, ModelDef, ModelOption, OAuthAccountChoice, OutMessage, PendingChangeInfo, PersonaInfo, TeamInfo, PreviousConversation, ThinkingBlock, ToolBlock, Turn, UserTurn } from "./types";
+import type { AgentEvent, ApprovalMode, ApprovalPolicy, ApprovalRequestInfo, AssistantBlock, AssistantTurn, Attachment, CheckpointPrompt, ConversationSummary, ErrorBlock, InMessage, MentionItem, Mode, ModelDef, ModelOption, OAuthAccountChoice, OutMessage, PendingChangeInfo, PersonaInfo, TeamInfo, PreviousConversation, ThinkingBlock, ToolBlock, Turn, UserTurn } from "./types";
 import { applyEvent, applyToBlocks, closeTrailingThinking, forceSettleOpenWork, parsePartialArgs, renderMentionTokens } from "./types";
 
 function post(msg: OutMessage) {
@@ -360,6 +360,27 @@ function SteeringNote({ text, action }: { text: string; action?: React.ReactNode
   </div>;
 }
 
+/** A continuation checkpoint for this conversation: being written, written, or failed. */
+function CheckpointBox({ block }: { block: AssistantBlock & { kind: "checkpoint" } }) {
+  const label = block.status === "running" ? "Creating checkpoint…" : block.status === "done" ? "Checkpoint created" : "Checkpoint failed";
+  return (
+    <div className={`checkpoint-box${block.status === "failed" ? " failed" : ""}`} role="status">
+      <div className="checkpoint-box-label">
+        <Icon name={block.status === "failed" ? "shieldWarning" : "history"} size={14} />
+        <strong>{label}</strong>
+        <span>{CHECKPOINT_REASON_LABEL[block.reason]}</span>
+      </div>
+      {block.status === "done" && (
+        <div className="checkpoint-box-sub">
+          {block.at !== undefined && <span>{new Date(block.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
+          {block.path && <button type="button" className="link-btn" title={block.path} onClick={() => post({ type: "openCheckpoint", path: block.path! })}>Open checkpoint</button>}
+        </div>
+      )}
+      {block.status === "failed" && block.error && <div className="checkpoint-box-sub">{block.error}</div>}
+    </div>
+  );
+}
+
 /** Marks where a continued conversation starts; everything above it is the earlier conversation. */
 function ContinuationDivider({ continuation }: { continuation: NonNullable<UserTurn["continuation"]> }) {
   return (
@@ -367,7 +388,7 @@ function ContinuationDivider({ continuation }: { continuation: NonNullable<UserT
       <div className="continuation-divider-label">
         <Icon name="history" size={14} />
         <strong>New conversation</strong>
-        <span>{continuation.reason === "quota-guard" ? "continued after the quota reset" : "continued after the prompt cache expired"}</span>
+        <span>{CONTINUATION_LABEL[continuation.reason]}</span>
       </div>
       <div className="continuation-divider-sub">
         Messages above are from{" "}
@@ -930,6 +951,7 @@ const AssistantContent = React.memo(function AssistantContent({ turn, turnIndex,
         render={(action) => <ThinkingCard block={block} action={action} />} />;
       if (block.kind === "error") return <div className="block-group" key={index}><ErrorCard block={block} /></div>;
       if (block.kind === "compaction") return <div className="block-group" key={index}><CompactionCard block={block} /></div>;
+      if (block.kind === "checkpoint") return <div className="block-group" key={index}><CheckpointBox block={block} /></div>;
       if (block.kind === "max-steps") return <div className="block-group" key={index}><MaxStepsCard block={block} running={running} /></div>;
       if (block.kind === "verification") return <VerificationCard key={index} summary={block.summary} />;
       if (block.kind === "steering") return <EditableOutput key={index} turn={turn} turnIndex={turnIndex} blockIndex={sourceIndex(turn, block)} kind="steering"
@@ -1048,6 +1070,8 @@ function SubagentChat({
                 <div className="block-group" key={bi}><ErrorCard block={b} callId={block.callId} defaultModel={subModelId} /></div>
               ) : b.kind === "compaction" ? (
                 <div className="block-group" key={bi}><CompactionCard block={b} callId={block.callId} /></div>
+              ) : b.kind === "checkpoint" ? (
+                <div className="block-group" key={bi}><CheckpointBox block={b} /></div>
               ) : b.kind === "max-steps" ? (
                 <div className="block-group" key={bi}><MaxStepsCard block={b} running={false} /></div>
               ) : b.kind === "verification" ? (
@@ -1134,6 +1158,49 @@ const ACTION_LABEL: Record<ApprovalRequestInfo["actionType"], string> = {
 /** In-chat approval prompt rendered on the tool/action card. Approve has a
  *  dropdown mirroring the Behavior settings for this action type (options
  *  update the global policy too). The agent stays blocked until resolved. */
+const CHECKPOINT_PROMPT_COPY: Record<CheckpointPrompt["kind"], { text: (tokens: string) => string; checkpoint?: string; send?: string; retry?: string }> = {
+  "cold-send": { text: (n) => `The prompt cache for this conversation has expired and no checkpoint exists. Sending now reads about ${n} tokens at full price.`, checkpoint: "Create checkpoint and continue", send: "Send without checkpoint" },
+  manual: { text: (n) => `The prompt cache has expired. Writing a checkpoint now reads about ${n} tokens at full price.`, checkpoint: "Create checkpoint" },
+  "forced-switch": { text: () => "This account stopped responding and could not write a checkpoint. Pick a model and account to write it; that model reads the whole history uncached. The conversation continues on its own model.", checkpoint: "Create checkpoint and continue", retry: "Retry this account" },
+  "switch-failed": { text: () => "The checkpoint could not be written.", send: "Send anyway" },
+};
+
+/** Asks who pays for a checkpoint that reads the history uncached, or whether to send without one. */
+function CheckpointDecisionCard({ convId, prompt }: { convId: string; prompt: CheckpointPrompt }) {
+  const copy = CHECKPOINT_PROMPT_COPY[prompt.kind];
+  const [model, setModel] = React.useState("");
+  // undefined = the account offered by the host; "" = Auto.
+  const [account, setAccount] = React.useState<string | undefined>(undefined);
+  const [sent, setSent] = React.useState(false);
+  // The host re-posts the card when a choice did not go through.
+  React.useEffect(() => setSent(false), [prompt]);
+  const decide = (choice: "checkpoint" | "send" | "retry" | "cancel") => {
+    setSent(true);
+    post({ type: "checkpointDecision", convId, choice,
+      ...(choice === "checkpoint" && model ? { model } : {}),
+      ...(choice === "checkpoint" && account !== undefined ? { account } : {}) });
+  };
+  return (
+    <div className="error-card retrying quota-wait checkpoint-decision" role="group" aria-label="Checkpoint decision">
+      <div className="quota-wait-main">
+        <Icon name="clock" size={12} className="error-spark" />
+        <span>{copy.text(prompt.tokens.toLocaleString("en-US"))}</span>
+      </div>
+      {prompt.error && <span className="error-detail">{prompt.error}</span>}
+      <div className="quota-wait-main">
+        {copy.checkpoint && <InlineModelPicker selected={model || prompt.model} onSelect={setModel} />}
+        {copy.checkpoint && <InlineAccountPicker model={model || prompt.model} selected={account ?? (model ? undefined : prompt.account)} onSelect={setAccount} />}
+        <span className="checkpoint-decision-actions">
+          {copy.checkpoint && <button type="button" className="ap-btn allow" disabled={sent} onClick={() => decide("checkpoint")}>{copy.checkpoint}</button>}
+          {copy.send && <button type="button" className="ap-btn" disabled={sent} onClick={() => decide("send")}>{copy.send}</button>}
+          {copy.retry && <button type="button" className="ap-btn" disabled={sent} onClick={() => decide("retry")}>{copy.retry}</button>}
+          <button type="button" className="ap-btn" disabled={sent} onClick={() => decide("cancel")}>Cancel</button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function ApprovalCard({ request, inline }: { request: ApprovalRequestInfo; inline?: boolean }) {
   const [menu, setMenu] = React.useState(false);
   const menuRef = React.useRef<HTMLDivElement>(null);
@@ -1311,6 +1378,7 @@ export function App() {
   const [pendingChanges, setPendingChanges] = React.useState<PendingChangeInfo[]>([]);
   // Pending in-chat approval requests, keyed by conversation id.
   const [approvals, setApprovals] = React.useState<Record<string, ApprovalRequestInfo[]>>({});
+  const [checkpointPrompts, setCheckpointPrompts] = React.useState<Record<string, CheckpointPrompt>>({});
   const [reviewOpen, setReviewOpen] = React.useState(false);
   const reviewDetailsId = React.useId();
   const changeTotals = pendingChanges.reduce((total, change) => ({
@@ -1813,6 +1881,12 @@ export function App() {
           setDraftTick();
           break;
         }
+        case "checkpointPrompt":
+          setCheckpointPrompts((all) => {
+            const { [msg.convId]: _closed, ...rest } = all;
+            return msg.prompt ? { ...rest, [msg.convId]: msg.prompt } : rest;
+          });
+          break;
         case "runPause": {
           const s = sessionFor(msg.convId);
           s.pause = msg.state === "off" ? undefined : msg.state;
@@ -2018,6 +2092,7 @@ export function App() {
             ev.type === "user-steering" ||
             ev.type === "retry" ||
             ev.type === "compaction" ||
+            ev.type === "checkpoint" ||
             ev.type === "error" ||
             ev.type === "run-result"
           ) {
@@ -2361,6 +2436,7 @@ export function App() {
   });
   const composerOnCancel = useStableCallback(() => post({ type: "cancelRun", convId: activeId }));
   const composerOnTogglePause = useStableCallback(() => post({ type: "setPause", convId: activeId, paused: !pause }));
+  const composerOnCreateCheckpoint = useStableCallback(() => post({ type: "createCheckpoint", convId: activeId }));
 
   return (
     <ModelPickerContext.Provider value={{ models, modelList, selectedModel, oauthAccounts, oauthAccountId }}>
@@ -2578,6 +2654,7 @@ export function App() {
 
             </div>
           ))}
+          {activeId && checkpointPrompts[activeId] && <CheckpointDecisionCard convId={activeId} prompt={checkpointPrompts[activeId]} />}
           </>
         )}
         </ModelOutputEditContext.Provider>
@@ -2696,6 +2773,7 @@ export function App() {
           onCancel={composerOnCancel}
           pause={pause}
           onTogglePause={composerOnTogglePause}
+          onCreateCheckpoint={composerOnCreateCheckpoint}
           submitWithCtrlEnter={uiPrefs.submitWithCtrlEnter}
         />
       </div>

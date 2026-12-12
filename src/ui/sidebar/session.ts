@@ -11,10 +11,12 @@ import type { Turn } from "../../shared/turns";
 import type { ApprovalActionType } from "../../agent/approvalPolicy";
 import type { Step } from "../../agent/types";
 import type { ContextState } from "../../agent/contextState";
-import type { CompactionDecision } from "../../agent/loopTypes";
+import type { CompactionDecision, StopSignal } from "../../agent/loopTypes";
 
 /** "Resume now" on a quota wait; `account: ""` switches the chat back to Auto. */
 export type QuotaResumeOptions = { callId?: string; model?: string; account?: string };
+
+export type { CheckpointPrompt } from "../../shared/chatSession";
 
 /** An in-chat approval request awaiting the user's decision. */
 export interface PendingApproval {
@@ -38,6 +40,8 @@ export interface RunSession {
   resolveDone: () => void;
   settled?: boolean;
   abort: AbortController;
+  /** Shared with the run and its subagents; setting `requested` stops them at the next boundary with a checkpoint. */
+  stopSignal: StopSignal;
   subagentAborts: Map<string, () => void>;
   pendingQuestions: Map<string, (answers: Record<string, string[]>) => void>;
   /** In-chat approval requests keyed by requestId. */

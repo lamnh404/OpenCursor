@@ -37,7 +37,13 @@ export interface ContextState {
   cacheTtlMs?: number;
   /** Context occupancy (tokens) of the last request; sizes the idle-checkpoint decision. */
   lastPromptTokens?: number;
-  /** Checkpoint written while idle, before the cache expired; used if the next message arrives cold. */
+  /** Account id that served the last request. */
+  servingAccount?: string;
+  /** Per account, what its prompt cache last held; valid only while the sent prefix is unchanged. */
+  accountCache?: Record<string, import("./checkpoint").AccountCachePoint>;
+  /** Checkpoint written ahead of need (idle, manual, account switch); used when the next message continues from it. */
+  savedCheckpoint?: import("./checkpoint").CheckpointRecord;
+  /** @deprecated Read-only fallback for conversations saved before `savedCheckpoint`. */
   idleCheckpoint?: import("./checkpoint").CheckpointRecord;
   /** Set by a run that ended to continue in a new conversation; consumed by the host. */
   handoff?: {
@@ -46,6 +52,8 @@ export interface ContextState {
     /** Model/account chosen on a manual wake; the continuation uses them. */
     model?: string;
     account?: string;
+    /** Account the continuation should be served by after a forced or automatic move. */
+    servingAccount?: string;
   };
 }
 
@@ -104,6 +112,7 @@ export function restoreContext(history: Step[], state?: ContextState): Step[] {
       state.todos = undefined;
       state.promptTokenRatio = undefined;
       state.lastPromptAt = undefined;
+      state.accountCache = undefined;
     }
     return [...history];
   }
@@ -124,6 +133,8 @@ export function saveContext(history: Step[], steps: Step[], state: ContextState,
   if (compacted) {
     const kept = (state.compactions ?? []).filter((c) => c.throughStep < history.length);
     state.compactions = [...kept, state.checkpoint].slice(-MAX_COMPACTION_SNAPSHOTS);
+    // A compaction rewrites the prefix, so no account's cache matches it any more.
+    state.accountCache = undefined;
   }
 }
 

@@ -43,7 +43,32 @@ export const IDLE_CHECKPOINT_FRACTION = 0.9;
 /** Below this context size a cold resend costs less than writing a checkpoint nobody may read. */
 export const IDLE_CHECKPOINT_MIN_TOKENS = 100_000;
 
-export type ContinuationReason = "quota-guard" | "idle";
+export type ContinuationReason = "quota-guard" | "idle" | "manual" | "account-switch";
+
+export { CHECKPOINT_REASON_LABEL, CONTINUATION_LABEL } from "../shared/turns";
+
+/** What one account's prompt cache last held for a conversation. */
+export interface AccountCachePoint {
+  at: number;
+  ttlMs: number;
+  /** Length of the lossless transcript the account last received. */
+  steps: number;
+  tokens: number;
+}
+
+export type SwitchDecision = "continue" | "checkpoint" | "cold";
+
+/**
+ * Whether moving a conversation to another account is worth a checkpoint.
+ * A checkpoint is only cheap while the account being left still holds the cache.
+ */
+export function decideAccountSwitch(input: { from?: AccountCachePoint; to?: AccountCachePoint; contextTokens: number; tokensSince: number; now?: number }): SwitchDecision {
+  const now = input.now ?? Date.now();
+  const warm = (point?: AccountCachePoint) => !!point && !isCacheCold(point.at, point.ttlMs, now);
+  const fullPrice = warm(input.to) ? input.tokensSince : input.contextTokens;
+  if (fullPrice < IDLE_CHECKPOINT_MIN_TOKENS) return "continue";
+  return warm(input.from) ? "checkpoint" : "cold";
+}
 
 /**
  * Appended after the cached conversation, so the request reads the whole
@@ -105,6 +130,8 @@ export async function readCheckpoint(file: string): Promise<string | undefined> 
 const REASON_TEXT: Record<ContinuationReason, string> = {
   "quota-guard": "The previous conversation was paused automatically when the usage quota neared its limit, and this conversation starts after the quota reset.",
   idle: "The previous conversation was idle long enough for its prompt cache to expire, so it continues here from a checkpoint instead of resending the full history.",
+  manual: "The previous conversation was stopped with a manual checkpoint, and it continues here from that checkpoint.",
+  "account-switch": "The previous conversation moved to another account, which has no prompt cache for it, so it continues here from a checkpoint.",
 };
 
 /** Paused subagents the new parent may resume by id. */

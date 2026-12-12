@@ -37,6 +37,23 @@ describe("saved working context", () => {
     }
   });
 
+  it("forgets per-account cache points when the prefix changes", () => {
+    const point = { at: 1, ttlMs: 3_600_000, steps: 2, tokens: 150_000 };
+    const history = [user("Original request"), user("Context")];
+    const compacted: ContextState = { accountCache: { a: point } };
+    saveContext(history, [summary], compacted);
+    expect(compacted.accountCache).toEqual({ a: point });
+    saveContext(history, [summary], compacted, true);
+    expect(compacted.accountCache).toBeUndefined();
+
+    const edited: ContextState = {};
+    saveContext(history, [summary], edited);
+    edited.accountCache = { a: point };
+    history[0] = user("Edited request");
+    restoreContext(history, edited);
+    expect(edited.accountCache).toBeUndefined();
+  });
+
   it("replaces old snapshots without duplicating their tail", () => {
     const history = [user("Original request")];
     const state: ContextState = {};

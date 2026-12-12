@@ -15,6 +15,8 @@ export interface Collaborator {
   model: string;
   /** Account chosen for this subagent on resume: undefined = follow the chat, "" = Auto, else a pinned account id. */
   oauthAccountId?: string;
+  /** Account that last served this subagent; its unpinned requests prefer it. */
+  servingAccount?: string;
   readonly: boolean;
   status: "running" | "completed" | "failed" | "interrupted";
   history: Step[];

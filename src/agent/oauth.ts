@@ -105,6 +105,17 @@ class OAuthAccountError extends Error {
 class OAuthConnectionError extends Error {
   constructor(message: string) { super(message); this.name = "OAuthConnectionError"; }
 }
+/** An account failed and another could serve, but the caller asked to decide before moving. */
+export class OAuthAccountSwitchError extends Error {
+  readonly status?: number;
+  constructor(readonly accountId: string, readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "OAuthAccountSwitchError";
+    if (cause instanceof ChatHTTPError) this.status = cause.status;
+    const retryAfterMs = (cause as { retryAfterMs?: number } | undefined)?.retryAfterMs;
+    if (retryAfterMs !== undefined) Object.assign(this, { retryAfterMs });
+  }
+}
 
 /** Index of account ids persisted in globalState. */
 const INDEX_KEY = "ocursor.oauth.accountIds";
@@ -243,11 +254,41 @@ function enabledOfKind(kind: OAuthKind): OAuthAccount[] {
   return [...accounts.values()].filter((a) => a.kind === kind && !a.disabled);
 }
 
+function availableOfKind(kind: OAuthKind): OAuthAccount[] {
+  return enabledOfKind(kind).filter(account => (accountCooldowns.get(account.id) ?? 0) <= Date.now());
+}
+
+/** A chat stays on the account that holds its prompt cache while that account is usable. */
+function preferredFirst(pool: OAuthAccount[], preferAccountId?: string): OAuthAccount[] {
+  const preferred = preferAccountId ? pool.find(account => account.id === preferAccountId) : undefined;
+  return preferred ? [preferred, ...pool.filter(account => account !== preferred)] : pool;
+}
+
+/** The account an unpinned request would use now; only the `first` strategy is predictable. */
+export function previewAccount(kind: OAuthKind, preferAccountId?: string): string | undefined {
+  if (getBalanceStrategy(kind) !== "first") return undefined;
+  return preferredFirst(availableOfKind(kind), preferAccountId)[0]?.id;
+}
+
+/** Another usable account of this kind, in insertion order. */
+export async function nextAvailableAccount(kind: OAuthKind, options: { exclude?: string; belowPercent?: number; signal?: AbortSignal }): Promise<string | undefined> {
+  for (const account of availableOfKind(kind)) {
+    if (account.id === options.exclude) continue;
+    if (options.belowPercent === undefined) return account.id;
+    // A failed lookup must not strand the run on an exhausted account.
+    const usage = await getAccountLimits(account.id, options.signal).catch(() => undefined);
+    options.signal?.throwIfAborted();
+    if (!usage?.limits.some(limit => limit.remaining <= options.belowPercent!)) return account.id;
+  }
+  return undefined;
+}
+
 /** Rank one bounded candidate snapshot per request, honoring the strategy. */
-async function rankedAccounts(kind: OAuthKind, signal: AbortSignal): Promise<OAuthAccount[]> {
-  const pool = enabledOfKind(kind).filter(account => (accountCooldowns.get(account.id) ?? 0) <= Date.now());
+async function rankedAccounts(kind: OAuthKind, signal: AbortSignal, preferAccountId?: string): Promise<OAuthAccount[]> {
+  const pool = availableOfKind(kind);
   if (pool.length <= 1) return pool;
   const strategy = getBalanceStrategy(kind);
+  if (strategy === "first") return preferredFirst(pool, preferAccountId);
   if (strategy === "round-robin") {
     const i = (rrCursor.get(kind) ?? -1) + 1;
     rrCursor.set(kind, i);
@@ -1347,6 +1388,10 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
   sampling?: SamplingParams;
   /** Pin the request to one account of this kind: no balancing or failover. */
   accountId?: string;
+  /** Unpinned, `first` strategy only: try this account first while it is usable. */
+  preferAccountId?: string;
+  /** Unpinned: throw OAuthAccountSwitchError instead of moving to another account. */
+  noFailover?: boolean;
   signal: AbortSignal;
 }): AsyncGenerator<ProviderEvent> {
   opts.signal.throwIfAborted();
@@ -1354,10 +1399,10 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
     yield* streamPinnedAccount(kind, opts.accountId, opts);
     return;
   }
-  const candidates = await waitForAccount(rankedAccounts(kind, opts.signal), opts.signal);
+  const candidates = await waitForAccount(rankedAccounts(kind, opts.signal, opts.preferAccountId), opts.signal);
   opts.signal.throwIfAborted();
   let lastError: unknown;
-  for (const candidate of candidates) {
+  for (const [index, candidate] of candidates.entries()) {
     opts.signal.throwIfAborted();
     const live = accounts.get(candidate.id);
     if (!live || live.disabled || live.kind !== kind || (accountCooldowns.get(live.id) ?? 0) > Date.now()) continue;
@@ -1370,7 +1415,7 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
         // Switching after any response content could repeat visible output or
         // tool side effects. Usage alone can be accounted without replaying it.
         if (event.type !== "usage") progressed = true;
-        yield event.type === "usage" ? { ...event, requestId } : event;
+        yield event.type === "usage" ? { ...event, requestId, accountId: live.id } : event;
       }
       accountCooldowns.delete(live.id);
       return;
@@ -1380,6 +1425,10 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
       if (!canFailOverAccount(error)) throw stopOAuthRetries(error);
       pauseAccount(live.id, error);
       if (progressed) throw stopOAuthRetries(error);
+      if (opts.noFailover && candidates.slice(index + 1).some(next => {
+        const other = accounts.get(next.id);
+        return !!other && !other.disabled && other.kind === kind && (accountCooldowns.get(other.id) ?? 0) <= Date.now();
+      })) throw stopOAuthRetries(new OAuthAccountSwitchError(live.id, error));
       lastError = error;
     }
   }
@@ -1411,7 +1460,7 @@ async function* streamPinnedAccount(kind: OAuthKind, id: string, opts: Parameter
   const stream = kind === "claude-code" ? streamClaudeCode(id, opts)
     : kind === "antigravity" ? streamAntigravity(id, opts) : kind === "codex" ? streamCodex(id, opts) : streamProviderAccount(id, opts);
   try {
-    for await (const event of stream) yield event.type === "usage" ? { ...event, requestId } : event;
+    for await (const event of stream) yield event.type === "usage" ? { ...event, requestId, accountId: id } : event;
     accountCooldowns.delete(id);
   } catch (error) {
     opts.signal.throwIfAborted();

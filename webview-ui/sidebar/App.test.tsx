@@ -20,7 +20,7 @@ vi.mock("../shared/vscode", () => ({ vscode: { postMessage: vi.fn() } }));
 const composerRenders = vi.hoisted(() => ({ count: 0 }));
 vi.mock("./components/Composer", () => ({
   KIND_SVG: {}, applyFileIconTo: vi.fn(),
-  Composer: (props: any) => (composerRenders.count++, <div data-testid="composer" data-running={props.isRunning} data-model={props.selectedModel} data-mode={props.mode} data-draft={props.tabDraft?.text ?? ""}><button data-testid="send" onClick={() => props.onSubmit("queued-A", [])}>Send fixture</button><button data-testid="agent" onClick={() => props.onMode("agent")}>Agent mode</button><button data-testid="select-model-b" onClick={() => props.onSelectModel("api::model-B")}>Select model B</button><button data-testid="cancel-edit" onClick={() => props.onCancelEdit?.()}>Cancel edit</button></div>),
+  Composer: (props: any) => (composerRenders.count++, <div data-testid="composer" data-running={props.isRunning} data-model={props.selectedModel} data-mode={props.mode} data-draft={props.tabDraft?.text ?? ""}><button data-testid="send" onClick={() => props.onSubmit("queued-A", [])}>Send fixture</button><button data-testid="agent" onClick={() => props.onMode("agent")}>Agent mode</button><button data-testid="select-model-b" onClick={() => props.onSelectModel("api::model-B")}>Select model B</button><button data-testid="cancel-edit" onClick={() => props.onCancelEdit?.()}>Cancel edit</button><button data-testid="create-checkpoint" onClick={() => props.onCreateCheckpoint?.()}>Create checkpoint</button></div>),
 }));
 let root: Root, container: HTMLDivElement;
 beforeEach(() => {
@@ -1045,6 +1045,89 @@ describe("production chat application lifecycle", () => {
     const retry = Array.from(card.querySelectorAll("button")).find((b) => b.textContent === "Try again")!;
     act(() => retry.click());
     expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resolveCompaction", action: "retry", thinkingLevel: "high" });
+  });
+
+  it("renders the three checkpoint box states", () => {
+    initial({ activeId: "A", runningConvIds: [] });
+    message({ type: "agentEvent", convId: "A", event: { type: "checkpoint", status: "running", reason: "manual" } });
+    let box = container.querySelector(".checkpoint-box")!;
+    expect(box.textContent).toContain("Creating checkpoint…");
+    expect(box.classList.contains("failed")).toBe(false);
+    expect(box.querySelector("button")).toBeNull();
+
+    message({ type: "agentEvent", convId: "A", event: { type: "checkpoint", status: "done", reason: "manual", path: "/w/.opencursor/checkpoints/c/x.md", at: 5 } });
+    expect(container.querySelectorAll(".checkpoint-box")).toHaveLength(1);
+    box = container.querySelector(".checkpoint-box")!;
+    expect(box.textContent).toContain("Checkpoint created");
+    expect(box.textContent).toContain("manual");
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => box.querySelector<HTMLButtonElement>("button")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "openCheckpoint", path: "/w/.opencursor/checkpoints/c/x.md" });
+
+    message({ type: "agentEvent", convId: "A", event: { type: "checkpoint", status: "running", reason: "idle" } });
+    message({ type: "agentEvent", convId: "A", event: { type: "checkpoint", status: "failed", reason: "idle", error: "HTTP 429" } });
+    const failed = container.querySelector(".checkpoint-box.failed")!;
+    expect(container.querySelectorAll(".checkpoint-box")).toHaveLength(2);
+    expect(failed.textContent).toContain("Checkpoint failed");
+    expect(failed.textContent).toContain("HTTP 429");
+  });
+
+  it("shows the checkpoint decision card per kind with only its choices and posts the picked model", () => {
+    const opus = "__oauth__:claude-code::claude-opus-5-5", gemini = "__oauth__:antigravity::gemini-4-argon-high";
+    initial({ activeId: "A", selectedModel: opus });
+    message({ type: "modelsFetched", models: [opus, gemini], modelList: [
+      { id: opus, name: "Claude Opus 5.5", kind: "claude-code", providerName: "Claude Code", options: [] },
+      { id: gemini, name: "Gemini 4 Argon (High)", kind: "antigravity", providerName: "Google Antigravity", options: [] },
+    ] });
+    const card = () => container.querySelector<HTMLElement>(".checkpoint-decision");
+    const buttons = () => [...card()!.querySelectorAll<HTMLButtonElement>("button.ap-btn")];
+    const show = (prompt: object | null) => message({ type: "checkpointPrompt", convId: "A", prompt });
+    const click = (label: string) => { vi.mocked(vscode.postMessage).mockClear(); act(() => buttons().find(button => button.textContent === label)!.click()); };
+    expect(card()).toBeNull();
+
+    show({ kind: "cold-send", tokens: 150_000, model: opus, account: "" });
+    expect(card()!.textContent).toContain("Sending now reads about 150,000 tokens at full price");
+    expect(buttons().map(button => button.textContent)).toEqual(["Create checkpoint and continue", "Send without checkpoint", "Cancel"]);
+    act(() => card()!.querySelector<HTMLElement>(".model-select")!.click());
+    act(() => Array.from(document.body.querySelectorAll<HTMLElement>(".model-picker .model-item")).find(el => el.textContent?.includes("Gemini 4 Argon (High)"))!.click());
+    click("Create checkpoint and continue");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "checkpoint", model: gemini });
+    expect(buttons().every(button => button.disabled)).toBe(true);
+
+    // The host re-posts the card with the failure; it becomes usable again.
+    show({ kind: "cold-send", tokens: 150_000, model: opus, account: "", error: "HTTP 503" });
+    expect(card()!.textContent).toContain("HTTP 503");
+    click("Send without checkpoint");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "send" });
+
+    show({ kind: "manual", tokens: 120_000, model: opus, account: "" });
+    expect(card()!.textContent).toContain("Writing a checkpoint now reads about 120,000 tokens at full price");
+    expect(buttons().map(button => button.textContent)).toEqual(["Create checkpoint", "Cancel"]);
+    click("Cancel");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "cancel" });
+
+    show({ kind: "forced-switch", tokens: 150_000, model: opus, account: "", error: "overloaded" });
+    expect(card()!.textContent).toContain("This account stopped responding and could not write a checkpoint");
+    expect(buttons().map(button => button.textContent)).toEqual(["Create checkpoint and continue", "Retry this account", "Cancel"]);
+    click("Retry this account");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "retry" });
+
+    show({ kind: "switch-failed", tokens: 150_000, model: opus, account: "" });
+    expect(card()!.textContent).toContain("The checkpoint could not be written");
+    expect(buttons().map(button => button.textContent)).toEqual(["Send anyway", "Cancel"]);
+    expect(card()!.querySelector(".model-select")).toBeNull();
+    click("Send anyway");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "send" });
+
+    show(null);
+    expect(card()).toBeNull();
+  });
+
+  it("asks the host for a checkpoint of the open conversation", () => {
+    initial({ activeId: "A" });
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="create-checkpoint"]')!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "createCheckpoint", convId: "A" });
   });
 
   it("follows the host's pause confirmation in the status line and clears it when the run ends", () => {

@@ -9,7 +9,7 @@
 
 import type { AssistantBlock, AssistantTurn } from "./types";
 
-const isNotice = (block: AssistantBlock) => block.kind === "verification" || block.kind === "error" && !block.retrying || block.kind === "max-steps";
+const isNotice = (block: AssistantBlock) => block.kind === "verification" || block.kind === "error" && !block.retrying || block.kind === "max-steps" || block.kind === "checkpoint";
 
 /** Keep the final reply and actionable notices outside folded work history. */
 export function splitWork(turn: AssistantTurn, running: boolean): { activity: AssistantBlock[]; conclusion: AssistantBlock[] } {

@@ -337,6 +337,60 @@ body.tab-dragging * {
 .continuation-divider-label span {
 	color: var(--fg-dim);
 }
+/* Same band as the continuation divider: a checkpoint is where a continuation would start. */
+.checkpoint-box {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	margin: 12px 0 8px;
+	padding: 10px 12px;
+	border-top: 2px solid var(--warn);
+	border-bottom: 1px solid var(--warn-line);
+	background: var(--warn-weak);
+	color: var(--fg-dim);
+	font-size: 0.85em;
+}
+.checkpoint-box-label {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	color: var(--warn);
+	font-size: 1.1em;
+}
+.checkpoint-box-label strong {
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	text-transform: uppercase;
+}
+.checkpoint-box-label span {
+	color: var(--fg-dim);
+}
+.checkpoint-box-sub {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+.checkpoint-box .link-btn {
+	background: none;
+	border: none;
+	padding: 0;
+	color: var(--vscode-textLink-foreground);
+	cursor: pointer;
+	font: inherit;
+}
+.checkpoint-box .link-btn:hover {
+	text-decoration: underline;
+}
+.checkpoint-box.failed {
+	border-top-color: var(--error);
+	border-bottom-color: var(--error-line);
+	background: var(--error-weak);
+}
+.checkpoint-box.failed .checkpoint-box-label {
+	color: var(--error);
+}
 /* The earlier conversation is context only: dimmed and never pinned while scrolling. */
 .previous-transcript {
 	opacity: 0.6;
@@ -2363,6 +2417,15 @@ button.working-head:focus-visible { outline: 1px solid var(--control-focus-borde
 	flex-wrap: wrap;
 }
 .error-card .quota-resume-btn {
+	margin-left: auto;
+}
+.error-card.checkpoint-decision {
+	margin: var(--sp-3) 0;
+}
+.checkpoint-decision-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--sp-2);
 	margin-left: auto;
 }
 .resume-model-select {

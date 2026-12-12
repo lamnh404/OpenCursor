@@ -44,6 +44,21 @@ export interface QueuedMessage {
   resume429?: boolean;
   /** Marks the opening message of a continuation conversation. */
   continuation?: import("./turns").ContinuationInfo;
+  /** The user chose to send this in place at full price; it is not offered a checkpoint again. */
+  skipCheckpointRoute?: true;
+}
+
+/**
+ * A question about a checkpoint that reads the history at full price.
+ * `tokens` is the estimated size of that read; `model` and `account`
+ * (`""` = Auto) are the defaults offered for writing it.
+ */
+export interface CheckpointPrompt {
+  kind: "cold-send" | "manual" | "forced-switch" | "switch-failed";
+  tokens: number;
+  model: string;
+  account: string;
+  error?: string;
 }
 
 export interface ChatWorkspaceState {

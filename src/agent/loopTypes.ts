@@ -23,6 +23,14 @@ export type CompactionDecision =
 /** A user's "Resume now" on a quota wait, optionally switching model and/or OAuth account. */
 export type QuotaWake = { action: "manual"; model?: string; account?: string };
 
+/** A request to stop at the next safe boundary and checkpoint; one object is shared by a run and its subagents. */
+export interface StopSignal { requested?: "manual" | "account-switch" }
+
+/** User's answer when the failing account could not write its own checkpoint. */
+export type CheckpointDecision =
+	| { action: "retry" }
+	| { action: "checkpoint"; record?: import("./checkpoint").CheckpointRecord };
+
 /** Every input needed to drive a single {@link runAgent} run. */
 export interface RunAgentOptions {
 	workspaceRoot?: string;
@@ -126,8 +134,22 @@ export interface RunAgentOptions {
 	agentId?: string;
 	/** Only write a checkpoint from the saved history (idle precompute); no new turn. */
 	checkpointOnly?: boolean;
-	/** Internal: a subagent stopped by the quota guard reports its checkpoint here. */
-	onQuotaGuardPause?: (checkpoint?: import("./checkpoint").CheckpointRecord) => void;
+	/** Why a `checkpointOnly` run writes its checkpoint; defaults to idle. */
+	checkpointReason?: import("./checkpoint").ContinuationReason;
+	/** Internal: account that last served this subagent; its requests prefer it. */
+	servingAccount?: string;
+	/** Internal: a subagent reports the account that served its request. */
+	onServingAccount?: (accountId: string) => void;
+	/** Internal: a subagent stopped at a checkpoint boundary reports its checkpoint here; `why` replaces the quota-rule wording. */
+	onQuotaGuardPause?: (checkpoint?: import("./checkpoint").CheckpointRecord, why?: string) => void;
+	/** Set `requested` to stop the run tree at the next boundary with a checkpoint. */
+	stopSignal?: StopSignal;
+	/** Checkpoint on the failing account before an unpinned chat moves to another one. */
+	accountSwitchCheckpoints?: boolean;
+	/** The failing account could not write the checkpoint: retry it, or supply a checkpoint written elsewhere. Absent = fail over. */
+	waitForCheckpointDecision?: (info: { tokens: number; error: string }, signal: AbortSignal) => Promise<CheckpointDecision>;
+	/** Internal: account lookup for a move; tests inject it. */
+	findNextAccount?: typeof import("./oauth").nextAvailableAccount;
 	onAfterRun?: () => void;
 	/** Blocking before-shell hook: resolves with a block reason to veto the command. */
 	onBeforeShell?: (command: string, signal?: AbortSignal) => Promise<string | undefined> | void;

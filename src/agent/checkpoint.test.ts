@@ -11,7 +11,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildContinuationMessage, cacheTtlMs, carryCollaborators, idleCheckpointDelay, isCacheCold, writeCheckpointFile } from "./checkpoint";
+import { buildContinuationMessage, cacheTtlMs, carryCollaborators, CHECKPOINT_REASON_LABEL, CONTINUATION_LABEL, decideAccountSwitch, idleCheckpointDelay, isCacheCold, writeCheckpointFile, type ContinuationReason } from "./checkpoint";
 import type { Collaborator } from "./collaborationState";
 
 const HOUR = 3_600_000;
@@ -83,5 +83,41 @@ describe("continuation", () => {
     expect(text).toContain("- a1: Explore");
     expect(text).toContain("<checkpoint>\n## Goal\nX\n</checkpoint>");
     expect(text.endsWith("New request:\nAlso add tests")).toBe(true);
+  });
+
+  it("explains every continuation reason", () => {
+    const message = (reason: ContinuationReason) => buildContinuationMessage({ reason, checkpoint: "x", checkpointPath: "/c/1.md", checkpointDir: "/c", agents: [] });
+    expect(message("manual")).toContain("manual checkpoint");
+    expect(message("account-switch")).toContain("another account");
+    for (const reason of ["quota-guard", "idle", "manual", "account-switch"] as const) {
+      expect(message(reason)).not.toContain("undefined");
+      expect(CONTINUATION_LABEL[reason]).toBeTruthy();
+      expect(CHECKPOINT_REASON_LABEL[reason]).toBeTruthy();
+    }
+  });
+});
+
+describe("decideAccountSwitch", () => {
+  const t = 1_000_000_000;
+  const warm = { at: t, ttlMs: HOUR, steps: 10, tokens: 150_000 };
+  const cold = { ...warm, at: t - HOUR };
+  it("continues under the threshold", () => {
+    expect(decideAccountSwitch({ from: warm, contextTokens: 99_999, tokensSince: 0, now: t })).toBe("continue");
+  });
+  it("checkpoints when the new account pays the whole context and the old one is warm", () => {
+    expect(decideAccountSwitch({ from: warm, contextTokens: 150_000, tokensSince: 0, now: t })).toBe("checkpoint");
+  });
+  it("reports cold when the account being left has expired", () => {
+    expect(decideAccountSwitch({ from: cold, contextTokens: 150_000, tokensSince: 0, now: t })).toBe("cold");
+    expect(decideAccountSwitch({ contextTokens: 150_000, tokensSince: 0, now: t })).toBe("cold");
+  });
+  it("continues on a switch back while that account is warm and little was added", () => {
+    expect(decideAccountSwitch({ from: warm, to: warm, contextTokens: 150_000, tokensSince: 20_000, now: t })).toBe("continue");
+  });
+  it("checkpoints on a switch back when 100K or more was added", () => {
+    expect(decideAccountSwitch({ from: warm, to: warm, contextTokens: 250_000, tokensSince: 100_000, now: t })).toBe("checkpoint");
+  });
+  it("ignores an expired record on the account being switched to", () => {
+    expect(decideAccountSwitch({ from: warm, to: cold, contextTokens: 150_000, tokensSince: 5_000, now: t })).toBe("checkpoint");
   });
 });
