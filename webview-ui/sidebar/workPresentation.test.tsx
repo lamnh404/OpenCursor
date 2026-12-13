@@ -36,6 +36,28 @@ describe("work and conclusion presentation", () => {
     const turn: AssistantTurn = { role: "assistant", blocks: [{ kind: "text", text: "I will change the file." }, tool] };
     expect(splitWork(turn, false)).toEqual({ activity: turn.blocks, conclusion: [] });
   });
+  it("moves only checkpoint failures that no later checkpoint resolved", () => {
+    const failed = (reason: "quota-guard" | "account-switch") => ({ kind: "checkpoint" as const, status: "failed" as const, reason, error: "fetch failed" });
+    const early = failed("quota-guard"), later = failed("account-switch");
+    const idle = { kind: "checkpoint" as const, status: "done" as const, reason: "idle" as const, path: "/c/x.md", at: 1 };
+    const reply = { kind: "text" as const, text: "All done." };
+
+    // Failures followed by a written checkpoint stay in the history where they happened.
+    const recovered: AssistantTurn = { role: "assistant", blocks: [tool, early, tool, later, tool, reply, idle] };
+    expect(splitWork(recovered, false)).toEqual({ activity: [tool, early, tool, later, tool], conclusion: [reply, idle] });
+
+    // Without a later written checkpoint every failure is still unresolved and stays at the end.
+    const missing: AssistantTurn = { role: "assistant", blocks: [tool, early, tool, later, tool, reply] };
+    expect(splitWork(missing, false)).toEqual({ activity: [tool, tool, tool], conclusion: [early, later, reply] });
+
+    // Only failures after the last written checkpoint are unresolved.
+    const partly: AssistantTurn = { role: "assistant", blocks: [tool, early, idle, tool, later, tool, reply] };
+    expect(splitWork(partly, false)).toEqual({ activity: [tool, early, idle, tool, tool], conclusion: [later, reply] });
+
+    // A failure that ended the turn keeps its place after the reply.
+    const ended: AssistantTurn = { role: "assistant", blocks: [tool, reply, later] };
+    expect(splitWork(ended, false)).toEqual({ activity: [tool], conclusion: [reply, later] });
+  });
   it("keeps live tools from previous steering segments open", () => {
     expect(hasLiveWork([{ ...tool, subStatus: "running" }])).toBe(true);
     expect(hasLiveWork([tool])).toBe(false);

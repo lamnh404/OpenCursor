@@ -11,6 +11,19 @@ import type { AssistantBlock, AssistantTurn } from "./types";
 
 const isNotice = (block: AssistantBlock) => block.kind === "verification" || block.kind === "error" && !block.retrying || block.kind === "max-steps" || block.kind === "checkpoint";
 
+/**
+ * A checkpoint box stays where it happened in the work history. A failure moves
+ * next to the reply only while no later checkpoint in the turn was written: it
+ * is still the checkpoint the conversation lacks. Once one is written, earlier
+ * failures would read as fresh errors at the end.
+ */
+function hoistable(blocks: AssistantBlock[]): (block: AssistantBlock) => boolean {
+  let lastWritten = -1;
+  blocks.forEach((block, index) => { if (block.kind === "checkpoint" && block.status === "done") lastWritten = index; });
+  const unresolved = new Set(blocks.filter((block, index) => block.kind === "checkpoint" && block.status === "failed" && index > lastWritten));
+  return (block) => block.kind === "checkpoint" ? unresolved.has(block) : isNotice(block);
+}
+
 /** Keep the final reply and actionable notices outside folded work history. */
 export function splitWork(turn: AssistantTurn, running: boolean): { activity: AssistantBlock[]; conclusion: AssistantBlock[] } {
   if (running) return { activity: turn.blocks, conclusion: [] };
@@ -34,8 +47,9 @@ export function splitWork(turn: AssistantTurn, running: boolean): { activity: As
     }
   }
   // Recovery and evidence should remain available even if later work follows.
-  conclusion = [...activity.filter(isNotice), ...conclusion];
-  activity = activity.filter(block => !isNotice(block));
+  const hoist = hoistable(turn.blocks);
+  conclusion = [...activity.filter(hoist), ...conclusion];
+  activity = activity.filter(block => !hoist(block));
   return { activity, conclusion };
 }
 
