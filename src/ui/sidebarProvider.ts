@@ -657,6 +657,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           await this._selectConversation(fork.id);
           break;
         }
+        case "copyConversationId":
+          if (typeof data.id === "string" && this._store.has(data.id)) {
+            await vscode.env.clipboard.writeText(data.id);
+            void vscode.window.showInformationMessage(`Copied conversation ID: ${data.id}`);
+          }
+          break;
         case "archiveConversation":
           if (this._sessions.has(data.id)) throw new Error("Stop the active run before archiving this conversation.");
           await this._store.update(data.id, { archivedAt: data.archived === false ? undefined : Date.now() });

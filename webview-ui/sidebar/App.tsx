@@ -1429,6 +1429,26 @@ export function App() {
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [moreOpen]);
+  const [tabMenu, setTabMenu] = React.useState<{ id: string; x: number; y: number } | null>(null);
+  const tabMenuRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (!tabMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (!tabMenuRef.current?.contains(e.target as Node)) setTabMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setTabMenu(null); };
+    const close = () => setTabMenu(null);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
+    };
+  }, [tabMenu]);
   const [personas, setPersonas] = React.useState<PersonaInfo[]>([]);
   const [personaId, setPersonaId] = React.useState("default");
   const [hasProviders, setHasProviders] = React.useState(true);
@@ -2560,6 +2580,10 @@ export function App() {
                     closeTab(tabId);
                   }
                 }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setTabMenu(tabId ? { id: tabId, x: e.clientX, y: e.clientY } : null);
+                }}
               >
                 {tabId !== activeId && sessionsRef.current.get(tabId)?.running && <span className="status-spinner tab-spin" />}
                 <span className="tab-title">{title}</span>
@@ -2593,6 +2617,19 @@ export function App() {
           )}
           <div ref={tabDropIndicatorRef} className="tab-drop-indicator" aria-hidden="true" />
         </div>
+        {tabMenu && (
+          <div
+            ref={tabMenuRef}
+            className="more-menu tab-context-menu"
+            role="menu"
+            style={{ position: "fixed", left: tabMenu.x, top: tabMenu.y, right: "auto" }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <button role="menuitem" onClick={() => { post({ type: "copyConversationId", id: tabMenu.id }); setTabMenu(null); }}>
+              <Icon name="copy" size={13} /> Copy conversation ID
+            </button>
+          </div>
+        )}
         <div className="actions">
           <button className="hicon" title="New Chat" onClick={() => post({ type: "newConversation" })}>
             <Icon name="plus" size={14} />
@@ -2661,7 +2698,7 @@ export function App() {
         onReview={(target) => post({ type: "startReview", target })}
         onSteer={(text) => { if (activeId) post({ type: "steerMessage", convId: activeId, text }); }} />}
 
-      <div className={"chat-messages" + (!subBlock && hasProviders && turns.length === 0 ? " is-empty" : "")} data-running={isRunning} ref={scrollRef} onScroll={onScroll} tabIndex={0} role="region" aria-label="Conversation">
+      <div className={"chat-messages" + (!subBlock && hasProviders && turns.length === 0 ? " is-empty" : "")} data-running={isRunning} data-following={following} ref={scrollRef} onScroll={onScroll} tabIndex={0} role="region" aria-label="Conversation">
         <TaskActivityContext.Provider value={isRunning}>
         <ModelOutputEditContext.Provider value={outputEdit}>
         {subBlock ? (

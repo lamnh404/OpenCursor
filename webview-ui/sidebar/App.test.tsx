@@ -1251,6 +1251,21 @@ describe("production chat application lifecycle", () => {
     expect(comp().dataset.mode).toBe("agent");
   });
 
+  it("replaces the native tab context menu with Copy conversation ID", () => {
+    initial({ workspaceState: { openTabs: ["A", "B"], drafts: {} } });
+    vi.mocked(vscode.postMessage).mockClear();
+    const tabB = container.querySelector<HTMLElement>('.tab-bar [data-tab-id="B"]')!;
+    const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 10 });
+    act(() => { tabB.dispatchEvent(ev); });
+    expect(ev.defaultPrevented).toBe(true);
+
+    const items = [...container.querySelectorAll<HTMLButtonElement>(".tab-context-menu button")];
+    expect(items.map((b) => b.textContent?.trim())).toEqual(["Copy conversation ID"]);
+    act(() => items[0].click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "copyConversationId", id: "B" });
+    expect(container.querySelector(".tab-context-menu")).toBeNull();
+  });
+
   describe("tab drag reordering", () => {
     // jsdom has no layout: lay tabs out as 100px-wide boxes with no gap.
     const layoutTabs = () => {

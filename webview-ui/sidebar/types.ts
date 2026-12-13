@@ -186,6 +186,7 @@ export type OutMessage =
   | { type: "queueAction"; convId: string; id: string; action: "remove" | "run" | "resume429" | "steer" | "up" | "down" | "edit"; model?: string; account?: string }
   | { type: "steerMessage"; convId: string; text: string }
   | { type: "forkConversation"; id: string }
+  | { type: "copyConversationId"; id: string }
   | { type: "archiveConversation"; id: string; archived: boolean }
   | { type: "searchConversations"; query: string; archived: boolean; requestId: number }
   | { type: "setGoal"; convId?: string; objective: string; tokenBudget?: number }
