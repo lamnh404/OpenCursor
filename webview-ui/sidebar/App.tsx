@@ -1632,6 +1632,49 @@ export function App() {
     spacedGroupRef.current = group;
   }, []);
 
+  // Turn groups use content-visibility: auto, so a never-rendered group above
+  // the viewport counts as a 300px placeholder until its bottom edge scrolls
+  // into view; it then grows to its real height downward, shoving the content
+  // being read off-screen. Native scroll anchoring can't help: it anchors to
+  // that very group, whose top doesn't move. So compensate by hand — the
+  // observer fires after layout but before paint, so the swap never shows.
+  const groupSizerRef = React.useRef<{ host: HTMLElement; observer: ResizeObserver; heights: WeakMap<Element, number>; observed: Set<Element> } | null>(null);
+  React.useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let sizer = groupSizerRef.current;
+    if (sizer?.host !== el) {
+      sizer?.observer.disconnect();
+      const heights = new WeakMap<Element, number>();
+      const observer = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const group = entry.target;
+          const height = entry.borderBoxSize?.[0]?.blockSize ?? group.getBoundingClientRect().height;
+          const before = heights.get(group);
+          heights.set(group, height);
+          if (before === undefined || !group.isConnected || stickRef.current) continue;
+          const delta = height - before;
+          if (Math.abs(delta) < 1) continue;
+          const viewTop = el.getBoundingClientRect().top;
+          const top = group.getBoundingClientRect().top;
+          // Only groups that were (essentially) above the viewport: a group the
+          // user is looking at that grows (expanding a card) must not move.
+          if (top < viewTop && top + before <= viewTop + 160) el.scrollTop += delta;
+        }
+      });
+      sizer = groupSizerRef.current = { host: el, observer, heights, observed: new Set() };
+    }
+    for (const group of sizer.observed) {
+      if (!group.isConnected) { sizer.observer.unobserve(group); sizer.observed.delete(group); }
+    }
+    for (const group of el.querySelectorAll(".chat-turn-group")) {
+      if (sizer.observed.has(group)) continue;
+      sizer.observed.add(group);
+      sizer.observer.observe(group);
+    }
+  });
+  React.useEffect(() => () => groupSizerRef.current?.observer.disconnect(), []);
+
   React.useEffect(() => {
     window.addEventListener("resize", sizeSpacer);
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(sizeSpacer);
