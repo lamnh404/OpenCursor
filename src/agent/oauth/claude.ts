@@ -130,6 +130,8 @@ export interface ClaudeMessagesOptions {
   modelParams?: ModelParams;
   /** Claude Code session UUID; shared by metadata.user_id and x-claude-code-session-id. */
   sessionId?: string;
+  /** Account identity whose saved signed thinking may be replayed in this request. */
+  thinkingIdentity?: string;
   signal: AbortSignal;
 }
 
@@ -137,10 +139,20 @@ export interface ClaudeMessagesOptions {
 export function buildClaudeMessagesRequest(accessToken: string, options: ClaudeMessagesOptions): {
   url: string;
   init: RequestInit;
+  /** Prefix fingerprint for signed thinking in the response, when replay is enabled. */
+  thinkingPrefix?: string;
 } {
   // Subscription requests get the 1-hour cache, as Claude Code requests it;
   // the default 5-minute entry expires during ordinary pauses between turns.
-  const { system, messages } = toAnthropic(options.messages, { cacheTtl: "1h" });
+  const tools = options.tools?.length ? options.tools.map((tool) => ({
+    name: tool.function.name,
+    description: tool.function.description,
+    input_schema: tool.function.parameters,
+  })) : undefined;
+  const { system, messages, thinkingPrefix } = toAnthropic(options.messages, {
+    cacheTtl: "1h",
+    ...(options.thinkingIdentity ? { thinkingReplay: { identity: options.thinkingIdentity, model: options.model, tools } } : {}),
+  });
   if (system[0]?.text !== CLAUDE_SYSTEM_PREFIX) {
     system.unshift({ type: "text", text: CLAUDE_SYSTEM_PREFIX });
   }
@@ -161,13 +173,7 @@ export function buildClaudeMessagesRequest(accessToken: string, options: ClaudeM
   if (options.modelParams?.maxContext === "1m" && needsContext1mBeta(options.model)) {
     featureBetas.push("context-1m-2025-08-07");
   }
-  if (options.tools?.length) {
-    body.tools = options.tools.map((tool) => ({
-      name: tool.function.name,
-      description: tool.function.description,
-      input_schema: tool.function.parameters,
-    }));
-  }
+  if (tools) body.tools = tools;
   // Claude Code beta set for this model (drops redact-thinking when summaries
   // are requested), plus any feature flag this request needs.
   const beta = mergeAnthropicBeta(selectAnthropicBeta(options.model, body), featureBetas.join(","));
@@ -195,5 +201,6 @@ export function buildClaudeMessagesRequest(accessToken: string, options: ClaudeM
       body: JSON.stringify(body),
       signal: options.signal,
     },
+    ...(thinkingPrefix ? { thinkingPrefix } : {}),
   };
 }

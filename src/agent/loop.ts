@@ -45,7 +45,7 @@ import { restoreContext, saveContext } from "./contextState";
 import { buildUserInfoBlock, buildOpenFilesBlock } from "../context/cursorContext";
 import { mcpManager, formatMcpToolResult } from "../integrations/mcpClient";
 import { firstMcpImage } from "../integrations/mcpContent";
-import type { AgentEvent, Attachment, ChatReasoning, Mode, ResponsesReasoning, Step, ToolCall, ToolSchema } from "./types";
+import type { AgentEvent, AnthropicThinking, Attachment, ChatReasoning, Mode, ResponsesReasoning, Step, ToolCall, ToolSchema } from "./types";
 import type { SubagentDef } from "../stores/featureStore";
 import type { RunAgentOptions, StopSignal, SubagentCheckpointDecision, SubagentCheckpointRequest } from "./loopTypes";
 import { buildTeamsBlock, findSubagentByName, resolveTeamSubagents } from "./teams";
@@ -1704,6 +1704,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			let thinking = "";
 			let responsesReasoning: ResponsesReasoning | undefined;
 			let chatReasoning: ChatReasoning | undefined;
+			let anthropicThinking: AnthropicThinking | undefined;
 			let finishReason = "";
 			let switchStopText: string | undefined;
 			const resumedPendingStep = step === 0 && pendingResumeCalls.length > 0;
@@ -1892,6 +1893,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 								responsesReasoning = ev.reasoning;
 							} else if (ev.type === "chat-reasoning") {
 								chatReasoning = ev.reasoning;
+							} else if (ev.type === "anthropic-thinking") {
+								anthropicThinking = ev.thinking;
 							} else if (ev.type === "tool-call-start") {
 								// Surface the tool card the moment the model commits to a call.
 								// No startedAt yet — countdown begins when execute actually starts.
@@ -2026,6 +2029,9 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						...(thinking ? { thinking } : {}),
 						...(responsesReasoning ? { responsesReasoning } : {}),
 						...(chatReasoning ? { chatReasoning } : {}),
+						// Saved only from a completed response; the next request replays it
+						// verbatim so the model keeps its reasoning across tool calls.
+						...(anthropicThinking && streamCompleted ? { anthropicThinking } : {}),
 					});
 				}
 			}

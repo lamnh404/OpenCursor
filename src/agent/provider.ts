@@ -19,6 +19,7 @@ import { applyChatSpeed } from "../shared/modelSpeed";
 import { compareModels } from "../shared/modelSort";
 import { AnthropicUsageTracker } from "./anthropicUsage";
 import { toAnthropic } from "./provider/anthropicMessages";
+import { AnthropicThinkingCollector, anthropicKeyIdentity } from "./provider/anthropicThinking";
 import { sseData } from "./provider/sse";
 import { withStreamDeadline, fetchWithConnectionTimeout } from "./provider/deadlines";
 import { UsageTracker } from "./provider/usage";
@@ -828,7 +829,13 @@ async function* streamAnthropic(opts: {
   modelParams?: ModelParams;
   signal: AbortSignal;
 }): AsyncGenerator<ProviderEvent> {
-  const { system, messages } = toAnthropic(opts.messages);
+  const tools = opts.tools?.length ? opts.tools.map((t) => ({
+    name: t.function.name,
+    description: t.function.description,
+    input_schema: t.function.parameters,
+  })) : undefined;
+  const thinkingReplay = { identity: anthropicKeyIdentity(normalizeBaseUrl(opts.apiBaseUrl), opts.apiKey), model: opts.model, tools };
+  const { system, messages, thinkingPrefix } = toAnthropic(opts.messages, { thinkingReplay });
 
   const maxTokens = opts.maxTokens && opts.maxTokens > 0
     ? opts.maxTokens
@@ -845,13 +852,7 @@ async function* streamAnthropic(opts: {
   // the one case that needs an explicit temperature (=1).
   const reasoningBetas = applyAnthropicReasoning(body, opts.model, maxTokens, opts.modelParams);
   applyAnthropicSampling(body, opts.model, opts.sampling);
-  if (opts.tools?.length) {
-    body.tools = opts.tools.map((t) => ({
-      name: t.function.name,
-      description: t.function.description,
-      input_schema: t.function.parameters,
-    }));
-  }
+  if (tools) body.tools = tools;
 
   // Current 1M models use that window natively; the legacy beta is retired.
   const betas: string[] = [...reasoningBetas, ...applyAnthropicSpeed(body, opts.model, opts.modelParams?.speed)];
@@ -880,6 +881,7 @@ async function* streamAnthropic(opts: {
   const usageTracker = new AnthropicUsageTracker();
 
   const toolBlocks: Record<number, { id: string; name: string; args: string }> = {};
+  const signedThinking = new AnthropicThinkingCollector();
 
   for await (const data of sseData(reader)) {
       if (!data || data === "[DONE]") continue;
@@ -889,6 +891,7 @@ async function* streamAnthropic(opts: {
       } catch {
         continue;
       }
+      signedThinking.observe(chunk);
 
       // In-band error frames arrive on a 200 response (overloaded, invalid
       // model, mid-stream rejection). Surface them instead of ending empty.
@@ -936,5 +939,7 @@ async function* streamAnthropic(opts: {
   if (finishReason === "refusal") {
     throw new ChatHTTPError(400, "Model refused the request (safety classifier). Try Opus 5 or another model, or rephrase.");
   }
+  const thinking = signedThinking.finish(finishReason, thinkingReplay, thinkingPrefix);
+  if (thinking) yield { type: "anthropic-thinking", thinking };
   yield { type: "done", finishReason };
 }

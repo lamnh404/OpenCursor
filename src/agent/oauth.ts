@@ -13,6 +13,7 @@ import * as http from "http";
 import { ProviderEvent, ToolSchema, WireMessage } from "./types";
 import { ChatHTTPError } from "./provider";
 import { AnthropicUsageTracker } from "./anthropicUsage";
+import { AnthropicThinkingCollector, claudeAccountIdentity, type AnthropicThinkingReplay } from "./provider/anthropicThinking";
 import { sseData } from "./provider/sse";
 import { CLAUDE_OAUTH_CONFIG as ANTHROPIC, buildClaudeAuthorizationUrl, buildClaudeMessagesRequest, claudeOAuthHeaders, claudeSeedUuid } from "./oauth/claude";
 import { CODEX_CONFIG as CODEX, codexHeaders, createCodexRequest, parseCodexStream, CodexProtocolError } from "./oauth/codex";
@@ -1525,11 +1526,17 @@ async function* streamProviderAccount(id: string, opts: Parameters<typeof stream
 async function* streamClaudeCode(id: string, opts: Parameters<typeof buildClaudeMessagesRequest>[1] & { promptCacheKey?: string }, requireEnabled = true): AsyncGenerator<ProviderEvent> {
   // Claude Code session: stable per conversation, else per account for this window.
   const sessionId = claudeSeedUuid(`session:${id}:${opts.promptCacheKey ?? runtimeSessionId(id)}`);
-  const response = await oauthFetch(id, (account) => buildClaudeMessagesRequest(account.accessToken, { ...opts, sessionId }), opts.signal, requireEnabled);
+  const thinkingIdentity = claudeAccountIdentity(id);
+  let thinkingPrefix: string | undefined;
+  const response = await oauthFetch(id, (account) => {
+    const request = buildClaudeMessagesRequest(account.accessToken, { ...opts, sessionId, thinkingIdentity });
+    thinkingPrefix = request.thinkingPrefix;
+    return request;
+  }, opts.signal, requireEnabled);
   if (!response.ok || !response.body) {
     throw await oauthStreamError("claude-code", response);
   }
-  yield* parseAnthropicStream(response.body.getReader());
+  yield* parseAnthropicStream(response.body.getReader(), { identity: thinkingIdentity, model: opts.model }, thinkingPrefix);
 }
 
 async function* streamCodex(id: string, opts: Parameters<typeof createCodexRequest>[0], requireEnabled = true): AsyncGenerator<ProviderEvent> {
@@ -1544,15 +1551,17 @@ async function* streamCodex(id: string, opts: Parameters<typeof createCodexReque
   }
 }
 
-async function* parseAnthropicStream(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<ProviderEvent> {
+async function* parseAnthropicStream(reader: ReadableStreamDefaultReader<Uint8Array>, replay?: AnthropicThinkingReplay, thinkingPrefix?: string): AsyncGenerator<ProviderEvent> {
   let finishReason = "stop";
   let finished = false;
   const usageTracker = new AnthropicUsageTracker();
   const toolBlocks: Record<number, { id: string; name: string; args: string }> = {};
+  const signedThinking = new AnthropicThinkingCollector();
   for await (const data of sseData(reader)) {
       if (!data || data === "[DONE]") continue;
       let chunk: any;
       try { chunk = JSON.parse(data); } catch { continue; }
+      signedThinking.observe(chunk);
       // Anthropic can stream a 200 OK then an in-band `error` event (overloaded,
       // invalid model, mid-stream effort/thinking rejection). Without this the
       // frame is silently dropped and the turn ends with no text and no error.
@@ -1593,6 +1602,8 @@ async function* parseAnthropicStream(reader: ReadableStreamDefaultReader<Uint8Ar
   if (finishReason === "refusal") {
     throw new ChatHTTPError(400, "claude-code refused the request (safety classifier). Try Opus 5 or another model, or rephrase.");
   }
+  const thinking = signedThinking.finish(finishReason, replay, thinkingPrefix);
+  if (thinking) yield { type: "anthropic-thinking", thinking };
   yield { type: "done", finishReason };
 }
 

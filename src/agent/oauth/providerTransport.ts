@@ -108,7 +108,7 @@ function reasoningHistory(messages: WireMessage[], identity: string, model: stri
 function portableMessages(messages: WireMessage[], identity: string, model: string): Record<string, unknown>[] {
   return messages.map(message => {
     if (message.role === "assistant") {
-      const { responsesReasoning: _responses, chatReasoning, tool_calls, ...portable } = message;
+      const { responsesReasoning: _responses, anthropicThinking: _anthropic, chatReasoning, tool_calls, ...portable } = message;
       return { ...portable, ...(tool_calls ? { tool_calls: tool_calls.map(call => ({ id: call.id, type: call.type, function: { ...call.function } })) } : {}),
         ...(chatReasoning?.endpoint === identity && chatReasoning.model === model ? { reasoning_content: chatReasoning.content } : {}) };
     }
