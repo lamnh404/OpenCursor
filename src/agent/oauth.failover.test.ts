@@ -13,7 +13,7 @@ import type { ProviderEvent, WireMessage } from "./types";
 
 vi.mock("vscode", () => ({ EventEmitter: class { event = () => ({ dispose() {} }); fire() {} } }));
 vi.mock("../stores/featureStore", () => ({ MODEL_CATALOG: [] }));
-import { disconnect, initOAuth, listAccounts, setAccountEnabled, streamOAuthChat, getBalanceStrategy, setBalanceStrategy, getStatus, nextAvailableAccount, OAuthAccountSwitchError, previewAccount } from "./oauth";
+import { disconnect, initOAuth, listAccounts, setAccountEnabled, streamOAuthChat, getBalanceStrategy, setBalanceStrategy, getStatus, nextAvailableAccount, OAuthAccountSwitchError, previewAccount, reorderAccounts } from "./oauth";
 import { streamChat } from "./provider";
 
 const secrets = new Map<string, string>();
@@ -79,6 +79,23 @@ describe("OAuth account failover", () => {
     await expect(setBalanceStrategy("highest-limit", "github")).rejects.toThrow("does not report account quota");
     await setBalanceStrategy("round-robin", "github");
     expect(getBalanceStrategy("github")).toBe("round-robin");
+  });
+  it("routes first-account requests by the user's saved account order", async () => {
+    const accounts = await seed("codex", { accounts: [{}, {}, {}] });
+    expect(previewAccount("codex")).toBe(accounts[0].id);
+    await reorderAccounts("codex", [accounts[2].id, accounts[0].id, accounts[1].id]);
+    expect(listAccounts().map(account => account.id)).toEqual([accounts[2].id, accounts[0].id, accounts[1].id]);
+    expect(state.get("ocursor.oauth.accountIds")).toEqual([accounts[2].id, accounts[0].id, accounts[1].id]);
+    expect(previewAccount("codex")).toBe(accounts[2].id);
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => success("codex")); vi.stubGlobal("fetch", fetch);
+    await chat("codex");
+    expect(token(fetch.mock.calls[0][1])).toBe("token-2");
+    // The order survives a reload even though secrets resolve out of order.
+    initOAuth({ globalState: { get: (key: string, fallback: unknown) => state.get(key) ?? fallback, update: async (key: string, value: unknown) => { state.set(key, value); } },
+      secrets: { get: async (key: string) => { if (key.endsWith(accounts[2].id)) await new Promise(r => setTimeout(r, 5)); return secrets.get(key); }, store: async () => {}, delete: async () => {} },
+    } as unknown as Parameters<typeof initOAuth>[0]);
+    await vi.waitFor(() => expect(listAccounts()).toHaveLength(3));
+    expect(listAccounts().map(account => account.id)).toEqual([accounts[2].id, accounts[0].id, accounts[1].id]);
   });
   it("scopes encrypted Codex history to the actual account across round-robin tool turns", async () => {
     // A shared upstream workspace must not make distinct local credentials equivalent.

@@ -35,6 +35,7 @@ import { ApiProviderCard, apiKeysFor } from "./ApiProviderCard";
 import { ApiKeyDialog } from "./ApiKeyDialog";
 import { useApiKeyAction } from "./apiKeyActions";
 import { supportsOAuthQuota } from "../../../src/shared/oauthProviders";
+import { moveToSlot, slotForPointer } from "../../sidebar/useTabReorder";
 
 // Custom providers are OpenAI- or Anthropic-compatible endpoints only.
 const KIND_ORDER: ProviderKind[] = ["openai", "anthropic"];
@@ -151,7 +152,7 @@ function ProviderModal({ provider, method, isNew, onClose, onBack, onSave }: {
 }
 
 /** A connected OAuth account card, expandable to show usage limits. */
-export function OAuthAccountCard({ account, defaultOpen, refreshToken = 0, grouped = false }: { account: OAuthAccountInfo; defaultOpen?: boolean; refreshToken?: number; grouped?: boolean }) {
+export function OAuthAccountCard({ account, defaultOpen, refreshToken = 0, grouped = false, dragHandle, dragging = false }: { account: OAuthAccountInfo; defaultOpen?: boolean; refreshToken?: number; grouped?: boolean; dragHandle?: React.ReactNode; dragging?: boolean }) {
   const [open, setOpen] = React.useState(!!defaultOpen);
   const [limits, setLimits] = React.useState<OAuthLimit[] | null>(null);
   const [resetCredits, setResetCredits] = React.useState<number | undefined>(undefined);
@@ -253,9 +254,10 @@ export function OAuthAccountCard({ account, defaultOpen, refreshToken = 0, group
   };
   const enabled = account.disabled !== true;
   return (
-    <div className="feature-card" style={enabled ? undefined : { opacity: 0.55 }}>
+    <div className={"feature-card" + (dragging ? " dragging" : "")} data-account-id={account.id} style={enabled ? undefined : { opacity: 0.55 }}>
       <div className="fc-head" style={{ cursor: "pointer" }} onClick={toggle}>
         <div className="fc-title-input" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {dragHandle}
           <Icon name={open ? "chevD" : "chevR"} size={14} />
           {!grouped && <><ProviderIcon provider={account.kind} size={20} /><span>{OAUTH_LABEL[account.kind]}</span></>}
           <span className={grouped ? "oauth-account-name" : "row-desc"}>{!grouped && "· "}{account.email || account.accountId || `Account ${account.id.slice(-6)}`}</span>
@@ -307,6 +309,104 @@ export function OAuthAccountCard({ account, defaultOpen, refreshToken = 0, group
       )}
     </div>
   );
+}
+
+const accountName = (account: OAuthAccountInfo) => account.email || account.accountId || `Account ${account.id.slice(-6)}`;
+
+/** One provider's accounts in priority order. Dragging uses pointer events because
+ * native HTML5 drag and drop is unreliable inside VS Code webviews. */
+function OAuthAccountList({ kind, accounts }: { kind: OAuthKind; accounts: OAuthAccountInfo[] }) {
+  const listRef = React.useRef<HTMLDivElement>(null);
+  const ids = accounts.map(account => account.id);
+  const idsKey = ids.join("\n");
+  const [order, setOrder] = React.useState(ids);
+  const orderRef = React.useRef(order);
+  const dragRef = React.useRef<{ id: string; pointerId: number; start: string[]; cleanup: () => void } | null>(null);
+  const [dragging, setDragging] = React.useState<string>();
+  const update = (next: string[]) => { orderRef.current = next; setOrder(next); };
+  // The host's order wins whenever it changes, except mid-drag.
+  React.useEffect(() => { if (!dragRef.current) update(idsKey ? idsKey.split("\n") : []); }, [idsKey]);
+  const byId = new Map(accounts.map(account => [account.id, account]));
+  const ordered = [...order.filter(id => byId.has(id)), ...ids.filter(id => !order.includes(id))].map(id => byId.get(id)!);
+  const commit = (next: string[]) => {
+    update(next);
+    if (next.join("\n") !== idsKey) vscode.postMessage({ type: "oauthReorder", kind, ids: next });
+  };
+  const handleFor = (id: string) => [...(listRef.current?.querySelectorAll<HTMLElement>("[data-account-id]") ?? [])]
+    .find(row => row.dataset.accountId === id)?.querySelector<HTMLButtonElement>(".oauth-drag-handle");
+  const endDrag = (cancel: boolean) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    drag.cleanup();
+    document.body.classList.remove("oauth-account-dragging");
+    setDragging(undefined);
+    if (cancel) update(drag.start); else commit(orderRef.current);
+  };
+  const endDragRef = React.useRef(endDrag);
+  endDragRef.current = endDrag;
+  React.useEffect(() => () => { dragRef.current?.cleanup(); dragRef.current = null; document.body.classList.remove("oauth-account-dragging"); }, []);
+  // Window listeners, not pointer capture: React moves row nodes mid-drag, which would drop capture.
+  const onPointerDown = (event: React.PointerEvent<HTMLButtonElement>, id: string) => {
+    if (event.button !== 0 || dragRef.current) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const pointerId = event.pointerId;
+    const onMove = (ev: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag || ev.pointerId !== pointerId || !listRef.current) return;
+      ev.preventDefault();
+      const rows = [...listRef.current.querySelectorAll<HTMLElement>("[data-account-id]")];
+      const midpoints = rows.map(row => { const box = row.getBoundingClientRect(); return box.top + box.height / 2; });
+      const current = orderRef.current;
+      const next = moveToSlot(current, current.indexOf(drag.id), slotForPointer(midpoints, ev.clientY));
+      if (next !== current) update(next);
+    };
+    const onUp = (ev: PointerEvent) => { if (ev.pointerId === pointerId) endDragRef.current(false); };
+    const onCancel = (ev: PointerEvent) => { if (ev.pointerId === pointerId) endDragRef.current(true); };
+    const onKey = (ev: KeyboardEvent) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); endDragRef.current(true); } };
+    const onBlur = () => endDragRef.current(true);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("blur", onBlur);
+    dragRef.current = { id, pointerId, start: orderRef.current, cleanup: () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("blur", onBlur);
+    } };
+    document.body.classList.add("oauth-account-dragging");
+    setDragging(id);
+  };
+  const onKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, id: string) => {
+    const delta = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+    if (!delta || dragRef.current) return;
+    event.preventDefault();
+    const current = orderRef.current;
+    const from = current.indexOf(id);
+    const to = from + delta;
+    if (from === -1 || to < 0 || to >= current.length) return;
+    commit(moveToSlot(current, from, delta > 0 ? to + 1 : to));
+    // Reordering DOM nodes can drop focus; keep it on the moved handle.
+    requestAnimationFrame(() => handleFor(id)?.focus());
+  };
+  return <div className="oauth-account-list" ref={listRef}>{ordered.map((account, index) =>
+    <OAuthAccountCard key={account.id} account={account} grouped dragging={dragging === account.id}
+      dragHandle={ordered.length > 1 && <button type="button" className="icon-btn oauth-drag-handle"
+        aria-label={`Reorder ${accountName(account)}, position ${index + 1} of ${ordered.length}`}
+        title="Drag to change priority (or use arrow keys)"
+        onPointerDown={event => onPointerDown(event, account.id)}
+        onKeyDown={event => onKeyDown(event, account.id)}
+        onClick={event => event.stopPropagation()}>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false">
+          <circle cx="6" cy="3.5" r="1.25" /><circle cx="10" cy="3.5" r="1.25" />
+          <circle cx="6" cy="8" r="1.25" /><circle cx="10" cy="8" r="1.25" />
+          <circle cx="6" cy="12.5" r="1.25" /><circle cx="10" cy="12.5" r="1.25" />
+        </svg>
+      </button>} />)}</div>;
 }
 
 /** Existing browser/manual completion controls remain visible during login. */
@@ -494,9 +594,9 @@ export function ProvidersPanel({ features, setFeatures, oauthStatus }: {
                     onChange={event => vscode.postMessage({ type: "oauthSetBalance", kind, strategy: event.target.value })}>
                     {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
                   </Select></label>
-                  <p className="panel-hint">{options.find(option => option.value === strategy)?.desc}. Automatic failover uses another enabled {label} account before a response starts.</p>
+                  <p className="panel-hint">{options.find(option => option.value === strategy)?.desc}. Automatic failover uses another enabled {label} account before a response starts.{accounts.length > 1 && " Drag accounts to set their priority order."}</p>
                 </div>
-                <div className="oauth-account-list">{accounts.map(account => <OAuthAccountCard key={account.id} account={account} grouped />)}</div>
+                <OAuthAccountList kind={kind} accounts={accounts} />
               </section>;
             })
           )}

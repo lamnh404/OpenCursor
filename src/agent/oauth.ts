@@ -141,10 +141,16 @@ export function initOAuth(context: vscode.ExtensionContext) {
   const ids = context.globalState.get<string[]>(INDEX_KEY, []) ?? [];
   void Promise.all(ids.map(async (id) => {
     const raw = await Promise.resolve(context.secrets.get(SECRET_KEY(id))).catch(() => undefined);
+    return parseStoredAccount(id, raw);
+  })).then((loaded) => {
     if (ctx !== context || generation !== contextGeneration) return;
-    const acc = parseStoredAccount(id, raw);
-    if (acc) accounts.set(acc.id, acc);
-  })).then(() => { if (ctx === context && generation === contextGeneration) emit(); });
+    // Insert in index order (not secret-read completion order): it is the user's account priority.
+    const live = new Map(accounts);
+    accounts.clear();
+    for (const acc of loaded) if (acc) accounts.set(acc.id, live.get(acc.id) ?? acc);
+    for (const acc of live.values()) if (!accounts.has(acc.id)) accounts.set(acc.id, acc);
+    emit();
+  });
 }
 
 const SECRET_PREFIX = "ocursor.oauth.acct.";
@@ -248,6 +254,30 @@ export async function setAccountEnabled(id: string, enabled: boolean) {
   if (!acc) return;
   await saveAccount({ ...acc, disabled: !enabled });
   emit();
+}
+
+/** Reorder one provider's accounts; the order is the `first` strategy's priority and failover order. */
+export async function reorderAccounts(kind: OAuthKind, orderedIds: string[]) {
+  if (!isOAuthProviderKind(kind) || !Array.isArray(orderedIds)) throw new Error("Unsupported account order.");
+  const ofKind = [...accounts.values()].filter(a => a.kind === kind);
+  const requested = [...new Set(orderedIds)].map(id => accounts.get(id)).filter((a): a is OAuthAccount => a?.kind === kind);
+  // Accounts missing from the request (e.g. added meanwhile) keep their relative order at the end.
+  const sorted = [...requested, ...ofKind.filter(a => !requested.includes(a))];
+  // Other kinds keep their positions; this kind's slots are refilled in the new order.
+  let next = 0;
+  const all = [...accounts.values()].map(a => a.kind === kind ? sorted[next++] : a);
+  accounts.clear();
+  for (const acc of all) accounts.set(acc.id, acc);
+  rrCursor.delete(kind);
+  const context = ctx;
+  const write = persistence.then(async () => {
+    const stored = context?.globalState.get<string[]>(INDEX_KEY, []) ?? [];
+    const known = new Set(accounts.keys());
+    await context?.globalState.update(INDEX_KEY, [...accounts.keys(), ...stored.filter(id => !known.has(id))]);
+  });
+  persistence = write.catch(() => {});
+  emit();
+  await write;
 }
 
 /** Enabled accounts of a kind, in insertion order. */
