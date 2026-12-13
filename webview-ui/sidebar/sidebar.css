@@ -507,6 +507,9 @@ body.tab-dragging * {
 	overflow: hidden;
 	position: relative;
 }
+.msg.user .bubble.expanded {
+	max-height: none;
+}
 /* Long messages: fade out the clipped bottom instead of a hard cut. */
 .msg.user .bubble.clamped::after {
 	content: "";

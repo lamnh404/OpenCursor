@@ -199,7 +199,7 @@ export type OutMessage =
   | { type: "resolveCompaction"; convId?: string; callId?: string; action: "retry" | "trim"; model?: string; thinkingLevel?: string }
   | { type: "revertToMessage"; index: number; revertFiles?: boolean }
   | { type: "estimateResend"; requestId: string; convId: string; index: number; text: string }
-  | { type: "editPrevious"; fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; mode?: Mode; revertFiles?: boolean; restore?: boolean }
+  | { type: "editPrevious"; fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; account?: string; mode?: Mode; revertFiles?: boolean; restore?: boolean }
   | { type: "browseAttachments" }
   | { type: "openSettings"; section?: string }
   | { type: "setApprovalPreset"; preset: "ask" | "review" | "allow" }

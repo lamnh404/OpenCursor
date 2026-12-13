@@ -1456,7 +1456,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
    * Like editing any earlier message, everything after it leaves the tab: the newer
    * continuations are archived (recoverable from History) and the tab switches to `convId`.
    */
-  private async _editPrevious(data: { fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; mode?: string; revertFiles?: boolean; restore?: boolean }) {
+  private async _editPrevious(data: { fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; account?: string; mode?: string; revertFiles?: boolean; restore?: boolean }) {
     const later: string[] = [];
     for (let id: string | undefined = data.fromConvId; id && id !== data.convId; id = this._store.getMetadata(id)?.continuedFrom) {
       if (later.includes(id)) break;
@@ -1473,6 +1473,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     if (data.restore) {
       if (data.revertFiles) await pendingChanges.rejectAll({ conversationId: data.convId, fromTurnIndex: data.fromIndex });
       await this._truncateConversation(data.convId, data.fromIndex);
+    } else {
+      // The account chosen in the edit composer was pinned on the chat being left, so carry it to the resent one.
+      const account = this._accountChoice(data.account);
+      if (account !== undefined) await this._setConversationAccount(data.convId, account, false);
     }
     this._view?.webview.postMessage({ type: "conversationRedirected", from: data.fromConvId, to: data.convId, fromTurns: this._turnsFor(data.fromConvId) });
     await this._selectConversation(data.convId);

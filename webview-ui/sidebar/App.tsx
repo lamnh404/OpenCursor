@@ -463,13 +463,15 @@ const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, on
   onEdit: (index: number, turn: UserTurn) => void; onResend: (index: number, turn: UserTurn) => void;
   onRevert: (index: number, turn: UserTurn) => void; onPreviewImage: (images: Attachment[], id: string) => void;
 }) {
+  // Editing is blocked during a run, so the click expands the clamped message instead.
+  const [expanded, setExpanded] = React.useState(false);
   return (
     <>
     {turn.continuation && <ContinuationDivider continuation={turn.continuation} />}
     <div className="msg user message-shell" data-turn-index={index}>
       <ClampedBubble
         measureKey={turn}
-        className="bubble"
+        className={"bubble" + (expanded ? " expanded" : "")}
         role="button"
         tabIndex={0}
         onKeyDown={(event) => {
@@ -477,9 +479,9 @@ const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, on
             event.preventDefault(); event.currentTarget.click();
           }
         }}
-        onClick={() => onEdit(index, turn)}
-        aria-disabled={isRunning || undefined}
-        title={isRunning ? "User message" : "Click to edit & resend"}
+        onClick={() => { if (isRunning) setExpanded(open => !open); else onEdit(index, turn); }}
+        aria-expanded={isRunning ? expanded : undefined}
+        title={isRunning ? (expanded ? "Click to collapse" : "Click to expand") : "Click to edit & resend"}
       >
         {turn.attachments && turn.attachments.length > 0 && (
           <div className="msg-attachments">
@@ -2381,6 +2383,9 @@ export function App() {
       modelList={modelList}
       selectedModel={selectedModel}
       onSelectModel={(m) => selectTabModel(m)}
+      oauthAccounts={oauthAccounts}
+      oauthAccountId={oauthAccountId}
+      onSelectAccount={composerOnSelectAccount}
       onSaveModelOptions={(modelId, options) => {
         setModelList((prev) => prev.map((m) => (m.id === modelId ? { ...m, options } : m)));
         post({ type: "saveModelOptions", modelId, options });
@@ -2412,7 +2417,7 @@ export function App() {
     setPreviousPrompt(null);
     setPreviousEditing(null);
     post({ type: "editPrevious", fromConvId: activeIdRef.current, convId: p.convId, fromIndex: p.index, text: p.text,
-      attachments: p.attachments.length ? p.attachments : undefined, model: selectedModel, mode, revertFiles, restore: p.restore });
+      attachments: p.attachments.length ? p.attachments : undefined, model: selectedModel, account: oauthAccountIdRef.current, mode, revertFiles, restore: p.restore });
   };
   const onPreviousEdit = useStableCallback((convId: string, index: number) => { if (!isRunning) { setEditingIndex(null); setPreviousEditing({ convId, index }); } });
   const onPreviousResend = useStableCallback((convId: string, index: number, turn: UserTurn) => askPrevious(convId, index, turn.text, turn.attachments ?? []));

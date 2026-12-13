@@ -2035,7 +2035,7 @@ export function Composer({
               return <ContextRing used={usedTokens ?? 0} total={contextWindowFor(modelList, selectedModel)} />;
             })()}
             <ModelPicker models={models} modelList={modelList} selected={selectedModel} onSelect={onSelectModel} onSaveOptions={onSaveModelOptions} onResetOptions={onResetModelOptions} />
-            {!editing && onSelectAccount && (
+            {onSelectAccount && (
               <AccountPicker accounts={oauthAccounts ?? []} chatModel={selectedModel} selected={oauthAccountId} onSelect={onSelectAccount} />
             )}
             {editing && (
