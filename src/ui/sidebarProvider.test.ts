@@ -20,6 +20,9 @@ import { MODEL_CATALOG, type ModelDef } from "../stores/featureStore";
 import * as vscode from "vscode";
 import { pendingChanges } from "../stores/pendingChanges";
 import type { RunSession } from "./sidebar/session";
+import * as fsp from "node:fs/promises";
+import * as nodeOs from "node:os";
+import * as nodePath from "node:path";
 
 vi.mock("vscode", () => ({ window: { showWarningMessage: vi.fn(), showErrorMessage: vi.fn(), state: { focused: true } }, commands: { executeCommand: vi.fn() } }));
 vi.mock("../agent/loop", () => ({ runAgent: vi.fn() }));
@@ -27,7 +30,7 @@ vi.mock("../agent/provider", () => ({ generateTitle: vi.fn(), listModels: vi.fn(
 vi.mock("../stores/featureStore", () => ({ MODEL_CATALOG: [], optionsToParams: () => ({}), kindMatches: (a: string, b: string) => a === b, providerEnabled: (p: any) => p.enabled !== false }));
 vi.mock("../agent/llamacpp", () => ({ ensureLoaded: vi.fn(), serverUrlFor: () => "http://local" }));
 vi.mock("../agent/ollama", () => ({ ollamaOpenAIBase: () => "http://ollama" }));
-vi.mock("../agent/oauth", () => ({ isConnected: vi.fn(() => true), OAUTH_LABEL: { codex: "Codex" } }));
+vi.mock("../agent/oauth", () => ({ isConnected: vi.fn(() => true), previewAccount: vi.fn(), OAUTH_LABEL: { codex: "Codex" } }));
 vi.mock("../stores/usageStore", () => ({ recordUsage: vi.fn() }));
 vi.mock("../integrations/hooksRunner", () => ({ runHooks: vi.fn(), runBlockingHooks: vi.fn(async () => undefined) }));
 vi.mock("../context/workspaceUtils", () => ({ getWorkspaceRoot: () => "/workspace", findWorkspaceRoot: () => "/workspace", safePath: (p: string) => p, withWorkspaceRoot: (_root: string | undefined, work: () => unknown) => work() }));
@@ -65,7 +68,7 @@ async function fixture(approvalPolicy: ApprovalPolicy = structuredClone(DEFAULT_
 function session() {
   let resolveDone!: () => void;
   const done = new Promise<void>((resolve) => { resolveDone = resolve; });
-  return { abort: new AbortController(), pendingApprovals: new Map(), pendingQuestions: new Map(), subagentAborts: new Map(), turns: [], history: [], contextState: {}, done, resolveDone };
+  return { abort: new AbortController(), pendingApprovals: new Map(), pendingQuestions: new Map(), subagentAborts: new Map(), turns: [], history: [], contextState: {}, stopSignal: {} as import("../agent/loopTypes").StopSignal, done, resolveDone };
 }
 
 beforeEach(() => {
@@ -876,6 +879,564 @@ describe("durable host-owned follow-up queue", () => {
   });
 });
 
+describe("checkpoint box outside a run", () => {
+  const warm = () => ({ lastPromptAt: Date.now() - 3_300_000, lastPromptTokens: 150_000, cacheTtlMs: 3_600_000 });
+  const record = { path: "/workspace/.opencursor/checkpoints/c/1.md", at: 5, reason: "idle" as const };
+
+  it("appends the idle checkpoint box to the stored turns without overwriting newer state", async () => {
+    const { host, store, a } = await fixture();
+    await store.update(a.id, { steps: [{ kind: "user", text: "go" }], turns: [{ role: "user", text: "go" }, { role: "assistant", blocks: [{ kind: "text", text: "Done." }] }], contextState: warm() });
+    vi.mocked(runAgent).mockImplementationOnce(async opts => {
+      opts.emit({ type: "checkpoint", status: "running", reason: "idle" });
+      await store.update(a.id, { title: "changed" });
+      opts.contextState!.savedCheckpoint = record;
+      opts.emit({ type: "checkpoint", status: "done", reason: "idle", path: record.path, at: record.at });
+    });
+    await host._writeIdleCheckpoint(a.id);
+    const saved = store.get(a.id)!;
+    expect(saved.title).toBe("changed");
+    expect(saved.contextState?.savedCheckpoint).toEqual(record);
+    expect((saved.turns.at(-1) as any).blocks).toEqual([{ kind: "text", text: "Done." }, { kind: "checkpoint", status: "done", reason: "idle", path: record.path, at: 5 }]);
+    const events = host._view.webview.postMessage.mock.calls.map(([message]: any[]) => message).filter((message: any) => message.type === "agentEvent");
+    expect(events.map((message: any) => [message.convId, message.event.status])).toEqual([[a.id, "running"], [a.id, "done"]]);
+  });
+
+  it("leaves the transcript alone once a run owns the conversation", async () => {
+    const { host, store, a } = await fixture();
+    await store.update(a.id, { steps: [{ kind: "user", text: "go" }], turns: [{ role: "user", text: "go" }], contextState: warm() });
+    vi.mocked(runAgent).mockImplementationOnce(async opts => {
+      host._sessions.set(a.id, session());
+      opts.emit({ type: "checkpoint", status: "running", reason: "idle" });
+    });
+    await host._writeIdleCheckpoint(a.id);
+    expect(store.get(a.id)!.turns).toEqual([{ role: "user", text: "go" }]);
+    expect(host._view.webview.postMessage.mock.calls.some(([message]: any[]) => message.type === "agentEvent")).toBe(false);
+    host._sessions.delete(a.id);
+  });
+
+  it("opens a checkpoint file from its box", async () => {
+    const { host } = await fixture();
+    let onMessage!: (data: any) => Promise<void>;
+    const webview = { options: {}, html: "", postMessage: vi.fn(), onDidReceiveMessage: (fn: any) => { onMessage = fn; } };
+    (vscode as any).workspace = { onDidChangeConfiguration: () => ({ dispose() {} }) };
+    (vscode as any).Uri = { joinPath: () => ({}) };
+    host.context.extensionUri = {};
+    (pendingChanges as any).onChange = () => () => {};
+    host.featureStore.onDidChange = () => ({ dispose() {} });
+    (oauth as any).onOAuthStatus = () => ({ dispose() {} });
+    host._getHtmlForWebview = () => "";
+    host.resolveWebviewView({ webview, onDidDispose: () => {} }, {}, {});
+    host._openFile = vi.fn();
+    await onMessage({ type: "openCheckpoint", path: record.path });
+    expect(host._openFile).toHaveBeenCalledWith(record.path);
+    delete (vscode as any).workspace; delete (vscode as any).Uri; delete (pendingChanges as any).onChange; delete (oauth as any).onOAuthStatus;
+  });
+});
+
+describe("manual checkpoints and continuations on another account", () => {
+  const HOUR = 3_600_000;
+  const checkpointFile = async () => {
+    const file = nodePath.join(await fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-host-")), "1.md");
+    await fsp.writeFile(file, "## Goal\nFinish the parser");
+    return file;
+  };
+  const continued = (store: ConversationStore, from: string) => store.listMetadata().find(c => c.continuedFrom === from)!;
+
+  it("requests a manual stop on a running conversation instead of writing a second checkpoint", async () => {
+    const { host, a } = await fixture();
+    const s = session(); host._sessions.set(a.id, s);
+    await host.createCheckpoint(a.id);
+    await host.createCheckpoint(a.id);
+    expect(s.stopSignal).toEqual({ requested: "manual" });
+    expect(runAgent).not.toHaveBeenCalled();
+    host._sessions.delete(a.id);
+  });
+
+  it("leaves a stop that is already in progress alone", async () => {
+    const { host, a } = await fixture();
+    const s = session(); s.stopSignal.requested = "account-switch"; host._sessions.set(a.id, s);
+    await host.createCheckpoint(a.id);
+    expect(s.stopSignal.requested).toBe("account-switch");
+    host._sessions.delete(a.id);
+  });
+
+  it("gives each run its own stop signal and arms account-switch checkpoints", async () => {
+    const { host, a } = await fixture();
+    host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "https://api.example.test", apiKey: "test", model: id, anthropic: false }));
+    let live: RunSession | undefined;
+    vi.mocked(runAgent).mockImplementationOnce(async () => { live = host._sessions.get(a.id); });
+    await host._handleMessage("go", undefined, { convId: a.id });
+    const opts = vi.mocked(runAgent).mock.calls[0][0];
+    expect(opts.stopSignal).toEqual({});
+    expect(opts.stopSignal).toBe(live!.stopSignal);
+    expect(opts.accountSwitchCheckpoints).toBe(true);
+    expect(opts.waitForCheckpointDecision).toEqual(expect.any(Function));
+  });
+
+  it("writes a manual checkpoint for an idle conversation with a warm cache, on the serving account", async () => {
+    const { host, store, a } = await fixture();
+    const record = { path: "/workspace/.opencursor/checkpoints/c/1.md", at: Date.now(), reason: "manual" as const };
+    await store.update(a.id, { steps: [{ kind: "user", text: "go" }], turns: [{ role: "user", text: "go" }, { role: "assistant", blocks: [{ kind: "text", text: "Done." }] }],
+      contextState: { lastPromptAt: Date.now(), cacheTtlMs: HOUR, lastPromptTokens: 5_000, servingAccount: "claude-code:b" } });
+    vi.mocked(runAgent).mockImplementationOnce(async opts => {
+      opts.emit({ type: "checkpoint", status: "running", reason: "manual" });
+      opts.contextState!.savedCheckpoint = record;
+      opts.emit({ type: "checkpoint", status: "done", reason: "manual", path: record.path, at: record.at });
+    });
+    await host.createCheckpoint(a.id);
+    expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ checkpointOnly: true, checkpointReason: "manual", contextState: expect.objectContaining({ servingAccount: "claude-code:b" }) }));
+    const saved = store.get(a.id)!;
+    expect(saved.contextState?.savedCheckpoint).toEqual(record);
+    expect(saved.contextState?.servingAccount).toBe("claude-code:b");
+    expect((saved.turns.at(-1) as any).blocks.at(-1)).toMatchObject({ kind: "checkpoint", status: "done", reason: "manual" });
+  });
+
+  it("writes one checkpoint when the manual action is repeated while it is being written", async () => {
+    const { host, store, a } = await fixture();
+    await store.update(a.id, { steps: [{ kind: "user", text: "go" }], turns: [{ role: "user", text: "go" }], contextState: { lastPromptAt: Date.now(), cacheTtlMs: HOUR } });
+    let release!: () => void;
+    vi.mocked(runAgent).mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const first = host.createCheckpoint(a.id);
+    const second = host.createCheckpoint(a.id);
+    await vi.waitFor(() => expect(runAgent).toHaveBeenCalledOnce());
+    release();
+    await Promise.all([first, second]);
+    expect(runAgent).toHaveBeenCalledOnce();
+  });
+
+  it("writes the checkpoint with another model and account without pinning it to the serving account", async () => {
+    const { host, store, a } = await fixture();
+    await store.update(a.id, { steps: [{ kind: "user", text: "go" }], turns: [{ role: "user", text: "go" }], oauthAccountId: "claude-code:a", contextState: { servingAccount: "claude-code:a" } });
+    host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "https://api.example.test", apiKey: "test", model: id, anthropic: false }));
+    await host._writeCheckpointNow(a.id, { reason: "account-switch", model: "api::other", account: "" });
+    const opts = vi.mocked(runAgent).mock.calls[0][0];
+    expect(opts).toMatchObject({ checkpointOnly: true, checkpointReason: "account-switch", model: "api::other" });
+    expect(opts.oauthAccountId).toBeUndefined();
+    expect(opts.contextState?.servingAccount).toBeUndefined();
+    expect(store.get(a.id)!.contextState?.servingAccount).toBe("claude-code:a");
+  });
+
+  it("skips the idle checkpoint when a newer checkpoint already covers the last reply", async () => {
+    const { host, store, a } = await fixture();
+    const lastPromptAt = Date.now() - 3_300_000;
+    await store.update(a.id, { steps: [{ kind: "user", text: "go" }], turns: [{ role: "user", text: "go" }],
+      contextState: { lastPromptAt, lastPromptTokens: 150_000, cacheTtlMs: HOUR, savedCheckpoint: { path: "/tmp/1.md", at: lastPromptAt + 1000, reason: "manual" } } });
+    await host._writeIdleCheckpoint(a.id);
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("keeps the quota guard on for a continuation that moved to another account", async () => {
+    const { host, store, a } = await fixture();
+    host._drainQueue = vi.fn();
+    const checkpoint = { path: await checkpointFile(), at: Date.now(), reason: "quota-guard" as const };
+    await store.update(a.id, { contextState: { handoff: { reason: "account-switch", checkpoint, servingAccount: "claude-code:b" } } });
+    const next = await host._consumeHandoff(a.id);
+    expect(store.getMetadata(next)?.quotaGuard).not.toBe(false);
+    expect(store.get(next)!.contextState?.servingAccount).toBe("claude-code:b");
+    expect(store.get(next)!.queue?.[0].continuation).toMatchObject({ from: a.id, reason: "account-switch" });
+    expect(store.get(a.id)!.contextState?.handoff).toBeUndefined();
+  });
+
+  it.each([["quota-guard", false], ["idle", undefined], ["manual", undefined], ["account-switch", undefined]] as const)(
+    "sets the quota guard of a %s continuation to %s", async (reason, quotaGuard) => {
+      const { host, store, a } = await fixture();
+      host._drainQueue = vi.fn();
+      const next = await host._continueConversation(a.id, reason, { path: await checkpointFile(), at: Date.now(), reason });
+      expect(store.getMetadata(next)?.quotaGuard).toBe(quotaGuard);
+    });
+
+  it("moves subagents that followed the chat and leaves pinned ones", async () => {
+    const { host, store, a } = await fixture();
+    host._drainQueue = vi.fn();
+    const agent = (id: string, extra: object) => ({ id, title: id, status: "interrupted", history: [{ kind: "user", text: "task" }], mailbox: [], createdAt: 1, updatedAt: 1, ...extra });
+    await store.update(a.id, { contextState: { agents: [agent("pinned", { oauthAccountId: "codex:x", servingAccount: "codex:x" }), agent("auto", { servingAccount: "claude-code:a" })] as any } });
+    const next = await host._continueConversation(a.id, "account-switch", { path: await checkpointFile(), at: Date.now(), reason: "account-switch" }, { servingAccount: "claude-code:b" });
+    const agents = store.get(next)!.contextState!.agents!;
+    expect(agents.map(item => [item.id, item.oauthAccountId, item.servingAccount])).toEqual([["pinned", "codex:x", "codex:x"], ["auto", undefined, "claude-code:b"]]);
+  });
+
+  it("takes the continued request out of the source conversation's queue", async () => {
+    const { host, store, a } = await fixture();
+    host._drainQueue = vi.fn();
+    await store.enqueue(a.id, { id: "held", text: "next", createdAt: 1, status: "queued" });
+    await store.enqueue(a.id, { id: "later", text: "after", createdAt: 2, status: "queued" });
+    const next = await host._continueConversation(a.id, "idle", { path: await checkpointFile(), at: Date.now(), reason: "idle" }, { text: "next", requestId: "held" });
+    expect(store.get(a.id)!.queue ?? []).toEqual([]);
+    expect(store.get(next)!.queue!.map(item => item.id)).toEqual(["held", "later"]);
+  });
+
+  it("continues a cold conversation with the stored checkpoint's own reason", async () => {
+    const { host, store, a } = await fixture();
+    const lastPromptAt = Date.now() - 3 * HOUR;
+    await store.update(a.id, { steps: [{ kind: "user", text: "go" }], turns: [{ role: "user", text: "go" }],
+      contextState: { lastPromptAt, cacheTtlMs: HOUR, savedCheckpoint: { path: await checkpointFile(), at: lastPromptAt + 1000, reason: "manual" } } });
+    // The continuation's request stays in its queue for inspection.
+    host._handleMessage = vi.fn(async () => "cancelled");
+    await host._submitMessage({ convId: a.id, text: "next" });
+    await vi.waitFor(() => expect(host._handleMessage).toHaveBeenCalled());
+    expect(store.get(continued(store, a.id).id)!.queue?.[0].continuation).toMatchObject({ from: a.id, reason: "manual" });
+    expect(store.get(a.id)!.queue ?? []).toEqual([]);
+  });
+});
+
+describe("send routing and the checkpoint decision card", () => {
+  const HOUR = 3_600_000;
+  const request = (extra: object = {}) => ({ id: "req", text: "next step", model: "api::model", createdAt: 1, status: "queued" as const, ...extra });
+  const prompts = (host: any) => host._view.webview.postMessage.mock.calls.map(([message]: any[]) => message).filter((message: any) => message.type === "checkpointPrompt");
+  const drafts = (host: any) => host._view.webview.postMessage.mock.calls.map(([message]: any[]) => message).filter((message: any) => message.type === "queueDraft");
+  const steps = (count: number) => Array.from({ length: count }, (_, i) => i % 2 ? { kind: "assistant" as const, text: "answer", calls: [] } : { kind: "user" as const, text: "ask" });
+  const claude = (host: any) => { host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "https://api.example.test", apiKey: "test", model: id, anthropic: true, oauthKind: "claude-code" })); };
+  const point = (age = 0, at = 4) => ({ at: Date.now() - age, ttlMs: HOUR, steps: at, tokens: 150_000 });
+  const checkpointFile = async () => {
+    const file = nodePath.join(await fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-route-")), "1.md");
+    await fsp.writeFile(file, "## Goal\nFinish the parser");
+    return file;
+  };
+  const writes = async (reason: "account-switch" | "manual" | "idle") => {
+    const record = { path: await checkpointFile(), at: Date.now(), reason };
+    vi.mocked(runAgent).mockImplementationOnce(async opts => {
+      opts.emit({ type: "checkpoint", status: "running", reason });
+      opts.contextState!.savedCheckpoint = record;
+      opts.emit({ type: "checkpoint", status: "done", reason, path: record.path, at: record.at });
+    });
+    return record;
+  };
+  const fails = () => vi.mocked(runAgent).mockImplementationOnce(async opts => {
+    opts.emit({ type: "checkpoint", status: "running", reason: opts.checkpointReason! });
+    opts.emit({ type: "checkpoint", status: "failed", reason: opts.checkpointReason!, error: "account is no longer connected" });
+  });
+  const continued = (store: ConversationStore, from: string) => store.listMetadata().find(c => c.continuedFrom === from)!;
+  /** A conversation whose last reply came from account a, with the next request queued. */
+  async function switching(state: object, conversation: object = {}) {
+    const made = await fixture();
+    claude(made.host);
+    made.host._drainQueue = vi.fn();
+    await made.store.update(made.a.id, { steps: steps(4), turns: [{ role: "user", text: "ask", model: "api::model" }, { role: "assistant", blocks: [{ kind: "text", text: "answer" }] }],
+      contextState: { lastPromptAt: Date.now(), cacheTtlMs: HOUR, lastPromptTokens: 150_000, servingAccount: "claude-code:a", accountCache: { "claude-code:a": point() }, ...state }, ...conversation });
+    await made.store.enqueue(made.a.id, request());
+    return made;
+  }
+  /** A cold conversation over the threshold with no checkpoint, its request held by the card. */
+  async function coldCard() {
+    const made = await fixture();
+    made.host._drainQueue = vi.fn();
+    made.host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "https://api.example.test", apiKey: "test", model: id, anthropic: false }));
+    await made.store.update(made.a.id, { model: "api::model", steps: steps(4), turns: [{ role: "user", text: "ask" }, { role: "assistant", blocks: [{ kind: "text", text: "answer" }] }],
+      contextState: { lastPromptAt: Date.now() - 3 * HOUR, cacheTtlMs: HOUR, lastPromptTokens: 150_000 } });
+    await made.store.enqueue(made.a.id, request());
+    expect(await made.host._routeQueued(made.a.id, request())).toBe("handled");
+    return made;
+  }
+
+  beforeEach(() => { vi.mocked(oauth.previewAccount).mockReset(); });
+
+  it("routes a legacy conversation with no account records exactly as before", async () => {
+    const { host, store, a } = await fixture();
+    await store.update(a.id, { steps: steps(4), contextState: { lastPromptAt: Date.now(), cacheTtlMs: HOUR, lastPromptTokens: 150_000, idleCheckpoint: { path: "/gone/1.md", at: 1, reason: "idle" } } });
+    expect(await host._routeQueued(a.id, request())).toBe("run");
+    await store.update(a.id, { contextState: undefined });
+    expect(await host._routeQueued(a.id, request())).toBe("run");
+    expect(prompts(host)).toEqual([]);
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("continues in place on a switch under the threshold", async () => {
+    const { host, a } = await switching({ lastPromptTokens: 40_000 });
+    vi.mocked(oauth.previewAccount).mockReturnValue("claude-code:b");
+    expect(await host._routeQueued(a.id, request())).toBe("run");
+    expect(oauth.previewAccount).toHaveBeenCalledWith("claude-code", "claude-code:a");
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("checkpoints on the account being left and continues on the new one", async () => {
+    const { host, store, a } = await switching({}, { oauthAccountId: "claude-code:b" });
+    await writes("account-switch");
+    expect(await host._routeQueued(a.id, request())).toBe("handled");
+    expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ checkpointOnly: true, checkpointReason: "account-switch", oauthAccountId: "claude-code:a", model: "api::model" }));
+    const next = store.get(continued(store, a.id).id)!;
+    expect(next.oauthAccountId).toBe("claude-code:b");
+    expect(next.contextState?.servingAccount).toBe("claude-code:b");
+    expect(next.queue![0]).toMatchObject({ id: "req", continuation: { from: a.id, reason: "account-switch" } });
+    expect(next.queue![0].text).toContain("next step");
+    expect(store.get(a.id)!.queue ?? []).toEqual([]);
+    expect(prompts(host)).toEqual([]);
+  });
+
+  it("continues in place on a switch back to a warm account with little added", async () => {
+    const { host, a } = await switching({ servingAccount: "claude-code:b", accountCache: { "claude-code:a": point(60_000, 2), "claude-code:b": point() } }, { oauthAccountId: "claude-code:a" });
+    expect(await host._routeQueued(a.id, request())).toBe("run");
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("does not treat changing the chip and changing it back as a switch", async () => {
+    const { host, a } = await switching({}, { oauthAccountId: "claude-code:a" });
+    expect(await host._routeQueued(a.id, request())).toBe("run");
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("leaves a change of provider to the plain send path", async () => {
+    const { host, a } = await switching({}, { oauthAccountId: "claude-code:b" });
+    host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "", apiKey: "", model: id, anthropic: false, oauthKind: "codex" }));
+    expect(await host._routeQueued(a.id, request())).toBe("run");
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("uses the stored checkpoint when the account being left is cold", async () => {
+    const lastPromptAt = Date.now() - 3 * HOUR;
+    const { host, store, a } = await switching({ lastPromptAt, accountCache: { "claude-code:a": point(3 * HOUR) }, savedCheckpoint: { path: await checkpointFile(), at: lastPromptAt + 1000, reason: "idle" } }, { oauthAccountId: "claude-code:b" });
+    expect(await host._routeQueued(a.id, request())).toBe("handled");
+    expect(runAgent).not.toHaveBeenCalled();
+    const next = store.get(continued(store, a.id).id)!;
+    expect(next.queue![0].continuation).toMatchObject({ reason: "idle" });
+    expect(next.contextState?.servingAccount).toBe("claude-code:b");
+  });
+
+  it("opens the cold-send card when cold, over the threshold and without a checkpoint", async () => {
+    const { host, store, a } = await coldCard();
+    expect(prompts(host)).toEqual([{ type: "checkpointPrompt", convId: a.id, prompt: { kind: "cold-send", tokens: 150_000, model: "api::model", account: "" } }]);
+    expect(store.get(a.id)!.queue).toMatchObject([{ id: "req", status: "queued" }]);
+    expect(host._queuePaused.has(a.id)).toBe(true);
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("holds a cold request in the queue without sending it or spinning", async () => {
+    const { host, store, a } = await fixture();
+    await store.update(a.id, { steps: steps(4), turns: [{ role: "user", text: "ask" }], contextState: { lastPromptAt: Date.now() - 3 * HOUR, cacheTtlMs: HOUR, lastPromptTokens: 150_000 } });
+    await host._submitMessage({ convId: a.id, text: "next step" });
+    await vi.waitFor(() => expect(prompts(host)).toHaveLength(1));
+    await host._queueWorkers.get(a.id);
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(store.get(a.id)!.queue).toMatchObject([{ text: "next step", status: "queued" }]);
+    expect(host._queueWorkers.has(a.id)).toBe(false);
+  });
+
+  it.each([
+    ["cold and under the threshold", { lastPromptTokens: 40_000 }, {}],
+    ["with cold-start checkpoints off", {}, { coldStartCheckpoints: false }],
+  ])("sends as today when %s", async (_name, state, feature) => {
+    const { host, store, a, features } = await fixture();
+    Object.assign(features, feature);
+    await store.update(a.id, { steps: steps(4), contextState: { lastPromptAt: Date.now() - 3 * HOUR, cacheTtlMs: HOUR, lastPromptTokens: 150_000, ...state } });
+    expect(await host._routeQueued(a.id, request())).toBe("run");
+    expect(prompts(host)).toEqual([]);
+  });
+
+  it("cold-send → checkpoint writes with the picked model and continues on the conversation's model", async () => {
+    const { host, store, a } = await coldCard();
+    await writes("idle");
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint", model: "api::other", account: "" });
+    expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ checkpointOnly: true, checkpointReason: "idle", model: "api::other" }));
+    const next = continued(store, a.id);
+    expect(next.model).toBe("api::model");
+    expect(store.get(next.id)!.queue![0]).toMatchObject({ id: "req", continuation: { reason: "idle" } });
+    expect(store.get(a.id)!.queue ?? []).toEqual([]);
+    expect(prompts(host).at(-1)).toEqual({ type: "checkpointPrompt", convId: a.id, prompt: null });
+    expect(host._queuePaused.has(a.id)).toBe(false);
+  });
+
+  it("cold-send keeps the card open with the error when the checkpoint cannot be written", async () => {
+    const { host, store, a } = await coldCard();
+    fails();
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint" });
+    expect(prompts(host).at(-1).prompt).toMatchObject({ kind: "cold-send", error: expect.any(String) });
+    expect(store.get(a.id)!.queue).toMatchObject([{ id: "req", status: "queued" }]);
+    expect((store.get(a.id)!.turns.at(-1) as any).blocks.at(-1)).toMatchObject({ kind: "checkpoint", status: "failed" });
+  });
+
+  it("cold-send → send runs in the same conversation; cancel returns the text to the composer", async () => {
+    const sent = await coldCard();
+    await sent.host._resolveCheckpointPrompt(sent.a.id, { choice: "send" });
+    expect(sent.store.get(sent.a.id)!.queue).toMatchObject([{ id: "req", status: "queued", skipCheckpointRoute: true }]);
+    expect(sent.host._queuePaused.has(sent.a.id)).toBe(false);
+    expect(sent.host._drainQueue).toHaveBeenCalledWith(sent.a.id);
+    expect(prompts(sent.host).at(-1).prompt).toBeNull();
+    expect(runAgent).not.toHaveBeenCalled();
+
+    const cancelled = await coldCard();
+    await cancelled.host._resolveCheckpointPrompt(cancelled.a.id, { choice: "cancel" });
+    expect(cancelled.store.get(cancelled.a.id)!.queue ?? []).toEqual([]);
+    expect(drafts(cancelled.host)).toEqual([{ type: "queueDraft", convId: cancelled.a.id, draft: { text: "next step", attachments: [] } }]);
+    expect(prompts(cancelled.host).at(-1).prompt).toBeNull();
+  });
+
+  it("sends a request marked to skip routing without asking again", async () => {
+    const { host, store, a } = await fixture();
+    host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "https://api.example.test", apiKey: "test", model: id, anthropic: false }));
+    host._routeQueued = vi.fn(async () => "handled");
+    await store.enqueue(a.id, request({ skipCheckpointRoute: true }));
+    await host._drainQueue(a.id);
+    expect(host._routeQueued).not.toHaveBeenCalled();
+    expect(vi.mocked(runAgent).mock.calls[0][0].prompt).toBe("next step");
+  });
+
+  it("returns the message and shows a red box when the serving account is gone", async () => {
+    const { host, store, a } = await switching({}, { oauthAccountId: "claude-code:b" });
+    fails();
+    expect(await host._routeQueued(a.id, request())).toBe("handled");
+    expect(drafts(host)).toEqual([{ type: "queueDraft", convId: a.id, draft: { text: "next step", attachments: [] } }]);
+    expect(prompts(host).at(-1).prompt).toMatchObject({ kind: "switch-failed" });
+    expect((store.get(a.id)!.turns.at(-1) as any).blocks.at(-1)).toMatchObject({ kind: "checkpoint", status: "failed", reason: "account-switch" });
+    expect(store.get(a.id)!.queue ?? []).toEqual([]);
+    expect(continued(store, a.id)).toBeUndefined();
+
+    await host._resolveCheckpointPrompt(a.id, { choice: "send" });
+    expect(store.get(a.id)!.queue).toMatchObject([{ id: "req", text: "next step", status: "queued", skipCheckpointRoute: true }]);
+    expect(drafts(host).at(-1).draft).toEqual({ text: "", attachments: [] });
+    expect(prompts(host).at(-1).prompt).toBeNull();
+  });
+
+  it("writes an unasked checkpoint on the account that holds the cache, not the one on the chip", async () => {
+    const { host, a } = await switching({}, { oauthAccountId: "claude-code:b" });
+    await host.createCheckpoint(a.id);
+    expect(vi.mocked(runAgent).mock.calls[0][0]).toMatchObject({ checkpointOnly: true, checkpointReason: "manual", oauthAccountId: "claude-code:a" });
+  });
+
+  it("moves to the new account from a checkpoint that already covers the history, without writing another", async () => {
+    const { host, store, a } = await switching({ savedCheckpoint: { path: await checkpointFile(), at: Date.now() + 1000, reason: "idle" } }, { oauthAccountId: "claude-code:b" });
+    expect(await host._routeQueued(a.id, request())).toBe("handled");
+    expect(runAgent).not.toHaveBeenCalled();
+    const next = store.get(continued(store, a.id).id)!;
+    expect(next.queue![0].continuation).toMatchObject({ reason: "account-switch" });
+    expect(next.contextState?.servingAccount).toBe("claude-code:b");
+  });
+
+  it("writes the account-switch checkpoint with the model of the last reply, not the newly picked one", async () => {
+    const { host, store, a } = await switching({}, { oauthAccountId: "claude-code:b", model: "api::other" });
+    await writes("account-switch");
+    expect(await host._routeQueued(a.id, request({ model: "api::other" }))).toBe("handled");
+    expect(vi.mocked(runAgent).mock.calls[0][0]).toMatchObject({ checkpointOnly: true, model: "api::model", oauthAccountId: "claude-code:a" });
+    expect(continued(store, a.id).model).toBe("api::other");
+  });
+
+  it("keeps the card and the checkpoint it is writing when another message is sent meanwhile", async () => {
+    const { host, store, a } = await coldCard();
+    const record = { path: await checkpointFile(), at: Date.now(), reason: "idle" as const };
+    let finish!: () => void;
+    vi.mocked(runAgent).mockImplementationOnce(async opts => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      opts.contextState!.savedCheckpoint = record;
+    });
+    const choosing = host._resolveCheckpointPrompt(a.id, { choice: "checkpoint" });
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    host._queuePaused.delete(a.id);
+    expect(await host._routeQueued(a.id, request())).toBe("handled");
+    expect(host._queuePaused.has(a.id)).toBe(true);
+    finish();
+    await choosing;
+    expect(runAgent).toHaveBeenCalledTimes(1);
+    expect(store.get(continued(store, a.id).id)!.queue![0]).toMatchObject({ id: "req", continuation: { reason: "idle" } });
+    expect(prompts(host).at(-1).prompt).toBeNull();
+  });
+
+  it("saves a returned message as the conversation's draft so a reload keeps it", async () => {
+    const failed = await switching({}, { oauthAccountId: "claude-code:b" });
+    fails();
+    await failed.host._routeQueued(failed.a.id, request());
+    expect(failed.store.getWorkspaceState().drafts[failed.a.id]).toEqual({ text: "next step", attachments: [] });
+    await failed.host._resolveCheckpointPrompt(failed.a.id, { choice: "send" });
+    expect(failed.store.getWorkspaceState().drafts[failed.a.id]).toEqual({ text: "", attachments: [] });
+
+    const cancelled = await coldCard();
+    await cancelled.host._resolveCheckpointPrompt(cancelled.a.id, { choice: "cancel" });
+    expect(cancelled.store.getWorkspaceState().drafts[cancelled.a.id]).toEqual({ text: "next step", attachments: [] });
+  });
+
+  it("closes the card and frees the queue when the held request is removed or edited from its row", async () => {
+    for (const action of ["remove", "edit"] as const) {
+      const { host, a } = await coldCard();
+      await host._queueAction(a.id, "req", action);
+      expect(prompts(host).at(-1).prompt).toBeNull();
+      expect(host._queuePaused.has(a.id)).toBe(false);
+    }
+  });
+
+  it("writes the manual checkpoint after the run when it was requested during the last step", async () => {
+    const { host, store, a } = await fixture();
+    host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "https://api.example.test", apiKey: "test", model: id, anthropic: false }));
+    await store.update(a.id, { steps: steps(2) });
+    vi.mocked(runAgent).mockImplementationOnce(async () => { await host.createCheckpoint(a.id); });
+    await host._handleMessage("go", undefined, { convId: a.id });
+    await vi.waitFor(() => expect(runAgent).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(runAgent).mock.calls[1][0]).toMatchObject({ checkpointOnly: true, checkpointReason: "manual" });
+  });
+
+  it("never asks about a checkpoint for a local model", async () => {
+    const { host, store, a } = await fixture();
+    host._localModel = () => ({ id: "local" });
+    await store.update(a.id, { steps: steps(4), contextState: { lastPromptAt: Date.now() - 3 * HOUR, cacheTtlMs: HOUR, lastPromptTokens: 150_000 } });
+    expect(await host._routeQueued(a.id, request())).toBe("run");
+    expect(prompts(host)).toEqual([]);
+  });
+
+  it("re-sends an open card on ready and clears it when the conversation is deleted", async () => {
+    const { host, a } = await coldCard();
+    host._view.webview.postMessage.mockClear();
+    host._postCheckpointPrompts();
+    expect(prompts(host)).toEqual([{ type: "checkpointPrompt", convId: a.id, prompt: expect.objectContaining({ kind: "cold-send" }) }]);
+    await host._deleteConversation(a.id);
+    expect(host._checkpointPrompts.has(a.id)).toBe(false);
+    host._view.webview.postMessage.mockClear();
+    host._postCheckpointPrompts();
+    expect(prompts(host)).toEqual([]);
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint" });
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("closes a card whose held request was removed from the queue", async () => {
+    const { host, store, a } = await coldCard();
+    await store.updateQueue(a.id, () => []);
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint" });
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(prompts(host).at(-1).prompt).toBeNull();
+  });
+
+  it("resolves a forced-switch decision from the card", async () => {
+    const { host, store, a } = await fixture();
+    host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "https://api.example.test", apiKey: "test", model: id, anthropic: false }));
+    await store.update(a.id, { model: "api::model", steps: steps(2) });
+    const s = session(); s.history = steps(4) as any; host._sessions.set(a.id, s);
+    const retried = host._waitForCheckpointDecision(a.id, { tokens: 150_000, error: "overloaded" }, s.abort.signal);
+    expect(prompts(host).at(-1).prompt).toEqual({ kind: "forced-switch", tokens: 150_000, model: "api::model", account: "", error: "overloaded" });
+    await host._resolveCheckpointPrompt(a.id, { choice: "retry" });
+    await expect(retried).resolves.toEqual({ action: "retry" });
+    expect(prompts(host).at(-1).prompt).toBeNull();
+
+    const written = host._waitForCheckpointDecision(a.id, { tokens: 150_000, error: "overloaded" }, s.abort.signal);
+    fails();
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint" });
+    expect(prompts(host).at(-1).prompt).toMatchObject({ kind: "forced-switch", error: expect.any(String) });
+    expect((s.turns.at(-1) as any).blocks.at(-1)).toMatchObject({ kind: "checkpoint", status: "failed" });
+    const record = await writes("account-switch");
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint", model: "api::other" });
+    await expect(written).resolves.toEqual({ action: "checkpoint", record });
+    const writer = vi.mocked(runAgent).mock.calls.at(-1)![0];
+    expect(writer).toMatchObject({ checkpointOnly: true, checkpointReason: "account-switch", model: "api::other" });
+    expect(writer.history).toBe(s.history);
+    expect(writer.oauthAccountId).toBeUndefined();
+    expect(store.get(a.id)!.contextState?.savedCheckpoint).toBeUndefined();
+
+    const stopped = host._waitForCheckpointDecision(a.id, { tokens: 150_000, error: "overloaded" }, s.abort.signal);
+    s.abort.abort();
+    await expect(stopped).rejects.toMatchObject({ name: "AbortError" });
+    expect(host._checkpointPrompts.has(a.id)).toBe(false);
+    host._sessions.delete(a.id);
+  });
+
+  it("asks before a manual checkpoint on a cold cache and writes with the picked model", async () => {
+    const { host, store, a } = await fixture();
+    host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "https://api.example.test", apiKey: "test", model: id, anthropic: false }));
+    await store.update(a.id, { model: "api::model", steps: steps(4), turns: [{ role: "user", text: "ask" }], contextState: { lastPromptAt: Date.now() - 3 * HOUR, cacheTtlMs: HOUR, lastPromptTokens: 150_000 } });
+    await host.createCheckpoint(a.id);
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(prompts(host).at(-1).prompt).toEqual({ kind: "manual", tokens: 150_000, model: "api::model", account: "" });
+    const record = await writes("manual");
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint", model: "api::other" });
+    expect(vi.mocked(runAgent).mock.calls[0][0]).toMatchObject({ checkpointReason: "manual", model: "api::other" });
+    expect(store.get(a.id)!.contextState?.savedCheckpoint).toEqual(record);
+    expect(prompts(host).at(-1).prompt).toBeNull();
+  });
+});
+
 describe("host-owned transcripts and model output edits", () => {
   const signedTurn = () => ({
     turns: [{ role: "user" as const, text: "Explain" }, { role: "assistant" as const, blocks: [{ kind: "thinking" as const, text: "Think" }, { kind: "text" as const, text: "Old answer" }] }],
@@ -1013,6 +1574,39 @@ describe("host-owned transcripts and model output edits", () => {
     host._resolveCompaction(a.id, undefined, { action: "trim" });
     await expect(parent).resolves.toEqual({ action: "trim" });
     expect((s as RunSession).compactionWaiters?.size).toBe(0);
+  });
+
+  it("surfaces a subagent's checkpoint decision, keeps it open when writing fails, and resolves it", async () => {
+    const { host, a } = await fixture();
+    const s = session();
+    host._sessions.set(a.id, s);
+    host._activeId = a.id;
+    host._view = { webview: { postMessage: vi.fn() } };
+    const record = { path: "/ck/agent-home-04.md", at: 1, reason: "idle" };
+    const write = vi.fn().mockResolvedValueOnce({ error: "HTTP 503" }).mockResolvedValueOnce({ record });
+    const request = { agentId: "home-04", callId: "t4", title: "Remake home 04", kind: "resume-cold" as const, tokens: 90_000, model: "m", account: "" };
+    const decision = host._waitForSubagentCheckpointDecision(a.id, s, request, write, s.abort.signal);
+    const posted = () => host._view.webview.postMessage.mock.calls.map((c: any[]) => c[0]).filter((m: any) => m.type === "subagentCheckpointPrompt");
+    const id = posted()[0].prompt.id;
+    expect(posted()[0].prompt).toMatchObject(request);
+
+    await host._resolveSubagentCheckpoint(a.id, id, { choice: "checkpoint", model: "writer" });
+    expect(write).toHaveBeenCalledWith({ model: "writer", account: undefined });
+    expect(posted().at(-1).prompt).toMatchObject({ busy: false, error: "HTTP 503" });
+
+    await host._resolveSubagentCheckpoint(a.id, id, { choice: "checkpoint" });
+    await expect(decision).resolves.toEqual({ action: "checkpoint", record });
+    expect(posted().at(-1)).toEqual({ type: "subagentCheckpointPrompt", convId: a.id, id });
+    expect((s as RunSession).subagentCheckpoints?.size).toBe(0);
+
+    const cancelled = host._waitForSubagentCheckpointDecision(a.id, s, request, write, s.abort.signal);
+    await host._resolveSubagentCheckpoint(a.id, posted().at(-1).prompt.id, { choice: "cancel" });
+    await expect(cancelled).resolves.toEqual({ action: "cancel" });
+
+    const stopped = host._waitForSubagentCheckpointDecision(a.id, s, request, write, s.abort.signal);
+    s.abort.abort();
+    await expect(stopped).rejects.toMatchObject({ name: "AbortError" });
+    expect((s as RunSession).subagentCheckpoints?.size).toBe(0);
   });
 
   it("pauses at the next boundary, blocks there, and resumes", async () => {

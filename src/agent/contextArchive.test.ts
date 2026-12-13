@@ -162,9 +162,46 @@ describe("ContextArchive", () => {
     expect(archive.read({ id }).length).toBeLessThanOrEqual(6000);
   });
 
-  it("microcompacts medium-sized stale tool outputs and oversized chatReasoning from earlier user turns while keeping current-turn outputs verbatim", () => {
+  it("never re-shortens earlier turns when a new user turn arrives, so the sent prefix stays byte-identical", () => {
     const archive = new ContextArchive();
-    const staleOutput = "stale line\n".repeat(450); // ~4950 chars (> 3500, < 8000)
+    const medium = "medium line\n".repeat(450); // ~5400 chars, under the threshold
+    const large = "large line\n".repeat(1000); // ~11000 chars, over the threshold
+    const thinking = { identity: "claude-code:a", model: "claude-opus-5-5", prefix: "p", content: [{ type: "thinking" as const, thinking: "t", signature: "s" }, { type: "tool_use" as const, id: "c1" }] };
+    const turn1: Step[] = [
+      { kind: "user", text: "Turn 1" },
+      { kind: "assistant", text: "", calls: [{ id: "c1", name: "Grep", arguments: "{}" }, { id: "c2", name: "Read", arguments: "{}" }], anthropicThinking: thinking },
+      { kind: "tool-result", callId: "c1", name: "Grep", status: "completed", output: medium },
+      { kind: "tool-result", callId: "c2", name: "Read", status: "completed", output: large },
+    ];
+    const first = archive.prepareSteps(turn1);
+    const second = archive.prepareSteps([...first, { kind: "assistant", text: "Done", calls: [] }, { kind: "user", text: "Turn 2" }]);
+    expect(second.slice(0, first.length)).toEqual(first);
+    expect(first[2].kind === "tool-result" && first[2].output).toBe(medium);
+    expect(first[3].kind === "tool-result" && first[3].output).toContain("ReadContext");
+    // Applying it again to an already-prepared history is a no-op.
+    expect(archive.prepareSteps(second)).toEqual(second);
+  });
+
+  it("drops signed thinking only when the tool-call input it was issued with is rewritten", () => {
+    const archive = new ContextArchive();
+    const thinking = { identity: "claude-code:a", model: "claude-opus-5-5", prefix: "p", content: [{ type: "thinking" as const, thinking: "t", signature: "s" }, { type: "tool_use" as const, id: "big" }] };
+    const prepared = archive.prepareSteps([
+      { kind: "user", text: "Write" },
+      { kind: "assistant", text: "", calls: [{ id: "big", name: "Write", arguments: JSON.stringify({ path: "a.ts", contents: "x".repeat(9000) }) }], anthropicThinking: thinking },
+      { kind: "tool-result", callId: "big", name: "Write", status: "completed", output: "ok" },
+    ]);
+    expect(prepared[1].kind === "assistant" && prepared[1].anthropicThinking).toBeUndefined();
+    const kept = archive.prepareSteps([
+      { kind: "user", text: "Read" },
+      { kind: "assistant", text: "", calls: [{ id: "big", name: "Read", arguments: "{}" }], anthropicThinking: thinking },
+      { kind: "tool-result", callId: "big", name: "Read", status: "completed", output: "x".repeat(9000) },
+    ]);
+    expect(kept[1].kind === "assistant" && kept[1].anthropicThinking).toEqual(thinking);
+  });
+
+  it("archives oversized chatReasoning from earlier user turns while keeping tool outputs below the threshold verbatim", () => {
+    const archive = new ContextArchive();
+    const staleOutput = "stale line\n".repeat(450); // ~4950 chars (< 8000)
     const currentOutput = "current line\n".repeat(450); // ~5850 chars (< 8000)
     const oldReasoning = "old reasoning ".repeat(700); // ~9800 chars (> 8000)
     const currentReasoning = "current reasoning ".repeat(700);
@@ -177,8 +214,7 @@ describe("ContextArchive", () => {
       { kind: "tool-result", callId: "c2", name: "Grep", status: "completed", output: currentOutput },
     ];
     const prepared = archive.prepareSteps(steps);
-    expect(prepared[2].kind === "tool-result" && prepared[2].output.length).toBeLessThanOrEqual(1800);
-    expect(prepared[2].kind === "tool-result" && prepared[2].output).toContain("ReadContext");
+    expect(prepared[2].kind === "tool-result" && prepared[2].output).toBe(staleOutput);
     expect(prepared[1].kind === "assistant" && prepared[1].chatReasoning).toBeUndefined();
     expect(prepared[5].kind === "tool-result" && prepared[5].output).toBe(currentOutput);
     expect(prepared[4].kind === "assistant" && prepared[4].chatReasoning?.content).toBe(currentReasoning);

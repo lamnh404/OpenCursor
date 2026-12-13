@@ -20,7 +20,7 @@ vi.mock("../shared/vscode", () => ({ vscode: { postMessage: vi.fn() } }));
 const composerRenders = vi.hoisted(() => ({ count: 0 }));
 vi.mock("./components/Composer", () => ({
   KIND_SVG: {}, applyFileIconTo: vi.fn(),
-  Composer: (props: any) => (composerRenders.count++, <div data-testid="composer" data-running={props.isRunning} data-model={props.selectedModel} data-mode={props.mode} data-draft={props.tabDraft?.text ?? ""} data-quote={props.replyQuote ?? ""}><button data-testid="send" onClick={() => props.onSubmit("queued-A", [])}>Send fixture</button><button data-testid="agent" onClick={() => props.onMode("agent")}>Agent mode</button><button data-testid="select-model-b" onClick={() => props.onSelectModel("api::model-B")}>Select model B</button><button data-testid="cancel-edit" onClick={() => props.onCancelEdit?.()}>Cancel edit</button></div>),
+  Composer: (props: any) => (composerRenders.count++, <div data-testid="composer" data-running={props.isRunning} data-model={props.selectedModel} data-mode={props.mode} data-draft={props.tabDraft?.text ?? ""} data-quote={props.replyQuote ?? ""}><button data-testid="send" onClick={() => props.onSubmit("queued-A", [])}>Send fixture</button><button data-testid="agent" onClick={() => props.onMode("agent")}>Agent mode</button><button data-testid="select-model-b" onClick={() => props.onSelectModel("api::model-B")}>Select model B</button><button data-testid="cancel-edit" onClick={() => props.onCancelEdit?.()}>Cancel edit</button><button data-testid="create-checkpoint" onClick={() => props.onCreateCheckpoint?.()}>Create checkpoint</button></div>),
 }));
 let root: Root, container: HTMLDivElement;
 beforeEach(() => {
@@ -706,6 +706,44 @@ describe("conversation message actions", () => {
     expect(vscode.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "sendMessage", fromIndex: 2, revertFiles: false }));
   });
 
+  describe("messages from an earlier conversation in the chain", () => {
+    const previous = [{ id: "OLD", title: "Old chat", turns: history }];
+    const current = [{ role: "user" as const, text: "Checkpoint", continuation: { from: "OLD", title: "Old chat", reason: "quota-guard" as const } }];
+    const posted = (type: string) => vi.mocked(vscode.postMessage).mock.calls.map(([m]) => m as any).filter((m) => m.type === type);
+
+    it("asks before resending, shows the input-token estimate, then sends through the old conversation", () => {
+      initial({ turns: current, previous, runningConvIds: [] });
+      vi.mocked(vscode.postMessage).mockClear();
+      act(() => container.querySelectorAll<HTMLButtonElement>('.previous-transcript [aria-label="Resend message"]')[0].click());
+      expect(container.querySelector(".modal-title")?.textContent).toBe("This is an old conversation");
+      const [request] = posted("estimateResend");
+      expect(request).toMatchObject({ convId: "OLD", index: 0, text: "First request" });
+      expect(container.querySelector<HTMLButtonElement>(".modal-actions .btn-primary")!.disabled).toBe(true);
+      message({ type: "resendEstimate", requestId: request.requestId, tokens: 123456, cacheWarm: false, changes: 0 });
+      expect(container.querySelector(".resend-estimate")?.textContent).toContain("123,456");
+      expect(posted("editPrevious")).toHaveLength(0);
+      act(() => container.querySelector<HTMLButtonElement>(".modal-actions .btn-primary")!.click());
+      expect(posted("editPrevious")).toEqual([expect.objectContaining({ fromConvId: "A", convId: "OLD", fromIndex: 0, text: "First request", revertFiles: false })]);
+    });
+
+    it("edits in place and confirms only when the edit is sent", () => {
+      initial({ turns: current, previous, runningConvIds: [] });
+      act(() => container.querySelectorAll<HTMLButtonElement>('.previous-transcript [aria-label="Edit message"]')[0].click());
+      expect(container.querySelectorAll(".previous-transcript .msg.user.editing")).toHaveLength(1);
+      expect(container.querySelector(".modal-title")).toBeNull();
+    });
+
+    it("reverts after confirmation without showing a token estimate", () => {
+      initial({ turns: current, previous, runningConvIds: [] });
+      vi.mocked(vscode.postMessage).mockClear();
+      act(() => container.querySelectorAll<HTMLButtonElement>('.previous-transcript [aria-label="Revert to this message"]')[1].click());
+      expect(container.querySelector(".modal-title")?.textContent).toBe("Revert to an old conversation?");
+      expect(container.querySelector(".resend-estimate")).toBeNull();
+      act(() => container.querySelector<HTMLButtonElement>(".modal-actions .btn-primary")!.click());
+      expect(posted("editPrevious")).toEqual([expect.objectContaining({ convId: "OLD", fromIndex: 2, restore: true })]);
+    });
+  });
+
   it("restores an earlier message as a draft without starting another run", () => {
     initial({ turns: history, runningConvIds: [] });
     vi.mocked(vscode.postMessage).mockClear();
@@ -1150,6 +1188,30 @@ describe("production chat application lifecycle", () => {
     expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeCheckpoint", callId: "task-1", account: "claude-code:spare" });
   });
 
+  it("opens a resumed subagent with its earlier work, original task, and a yellow resume divider", () => {
+    initial({
+      activeId: "A",
+      turns: [{ role: "user", text: "Go" }, { role: "assistant", blocks: [{
+        kind: "tool", callId: "task-2", name: "Task", status: "running", subStatus: "running",
+        input: { prompt: "Pick up where you left off" }, subBlocks: [],
+      }] }],
+    });
+    message({ type: "agentEvent", convId: "A", event: { type: "subagent-event", callId: "task-2", event: {
+      type: "subagent-resumed", agentId: "home-04", at: Date.now(), prompt: "Pick up where you left off",
+      history: [
+        { kind: "user", text: "Remake the home page" },
+        { kind: "assistant", text: "Earlier progress on the hero section.", calls: [] },
+      ],
+    } } });
+    act(() => container.querySelector<HTMLElement>(".subagent-card")!.click());
+    expect(container.querySelector(".subagent-prompt")!.textContent).toContain("Remake the home page");
+    expect(container.textContent).toContain("Earlier progress on the hero section.");
+    const divider = container.querySelector<HTMLElement>(".resume-divider");
+    expect(divider).not.toBeNull();
+    expect(divider!.textContent).toContain("Resumed");
+    expect(divider!.textContent).toContain("Pick up where you left off");
+  });
+
   it("pauses on a failed summary, reveals its error on click, and retries with a chosen thinking level", () => {
     initial({ activeId: "A" });
     message({
@@ -1178,6 +1240,122 @@ describe("production chat application lifecycle", () => {
     const retry = Array.from(card.querySelectorAll("button")).find((b) => b.textContent === "Try again")!;
     act(() => retry.click());
     expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resolveCompaction", action: "retry", thinkingLevel: "high" });
+  });
+
+  it("renders the three checkpoint box states", () => {
+    initial({ activeId: "A", runningConvIds: [] });
+    message({ type: "agentEvent", convId: "A", event: { type: "checkpoint", status: "running", reason: "manual" } });
+    let box = container.querySelector(".checkpoint-box")!;
+    expect(box.textContent).toContain("Creating checkpoint…");
+    expect(box.classList.contains("failed")).toBe(false);
+    expect(box.querySelector("button")).toBeNull();
+
+    message({ type: "agentEvent", convId: "A", event: { type: "checkpoint", status: "done", reason: "manual", path: "/w/.opencursor/checkpoints/c/x.md", at: 5 } });
+    expect(container.querySelectorAll(".checkpoint-box")).toHaveLength(1);
+    box = container.querySelector(".checkpoint-box")!;
+    expect(box.textContent).toContain("Checkpoint created");
+    expect(box.textContent).toContain("manual");
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => box.querySelector<HTMLButtonElement>("button")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "openCheckpoint", path: "/w/.opencursor/checkpoints/c/x.md" });
+
+    message({ type: "agentEvent", convId: "A", event: { type: "checkpoint", status: "running", reason: "idle" } });
+    message({ type: "agentEvent", convId: "A", event: { type: "checkpoint", status: "failed", reason: "idle", error: "HTTP 429" } });
+    const failed = container.querySelector(".checkpoint-box.failed")!;
+    expect(container.querySelectorAll(".checkpoint-box")).toHaveLength(2);
+    expect(failed.textContent).toContain("Checkpoint failed");
+    expect(failed.textContent).toContain("HTTP 429");
+  });
+
+  it("shows the checkpoint decision card per kind with only its choices and posts the picked model", () => {
+    const opus = "__oauth__:claude-code::claude-opus-5-5", gemini = "__oauth__:antigravity::gemini-4-argon-high";
+    initial({ activeId: "A", selectedModel: opus });
+    message({ type: "modelsFetched", models: [opus, gemini], modelList: [
+      { id: opus, name: "Claude Opus 5.5", kind: "claude-code", providerName: "Claude Code", options: [] },
+      { id: gemini, name: "Gemini 4 Argon (High)", kind: "antigravity", providerName: "Google Antigravity", options: [] },
+    ] });
+    const card = () => container.querySelector<HTMLElement>(".checkpoint-decision");
+    const buttons = () => [...card()!.querySelectorAll<HTMLButtonElement>("button.ap-btn")];
+    const show = (prompt: object | null) => message({ type: "checkpointPrompt", convId: "A", prompt });
+    const click = (label: string) => { vi.mocked(vscode.postMessage).mockClear(); act(() => buttons().find(button => button.textContent === label)!.click()); };
+    expect(card()).toBeNull();
+
+    show({ kind: "cold-send", tokens: 150_000, model: opus, account: "" });
+    expect(card()!.textContent).toContain("Sending now reads about 150,000 tokens at full price");
+    expect(buttons().map(button => button.textContent)).toEqual(["Create checkpoint and continue", "Send without checkpoint", "Cancel"]);
+    act(() => card()!.querySelector<HTMLElement>(".model-select")!.click());
+    act(() => Array.from(document.body.querySelectorAll<HTMLElement>(".model-picker .model-item")).find(el => el.textContent?.includes("Gemini 4 Argon (High)"))!.click());
+    click("Create checkpoint and continue");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "checkpoint", model: gemini });
+    expect(buttons().every(button => button.disabled)).toBe(true);
+
+    // The host re-posts the card with the failure; it becomes usable again.
+    show({ kind: "cold-send", tokens: 150_000, model: opus, account: "", error: "HTTP 503" });
+    expect(card()!.textContent).toContain("HTTP 503");
+    click("Send without checkpoint");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "send" });
+
+    show({ kind: "manual", tokens: 120_000, model: opus, account: "" });
+    expect(card()!.textContent).toContain("Writing a checkpoint now reads about 120,000 tokens at full price");
+    expect(buttons().map(button => button.textContent)).toEqual(["Create checkpoint", "Cancel"]);
+    click("Cancel");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "cancel" });
+
+    show({ kind: "forced-switch", tokens: 150_000, model: opus, account: "", error: "overloaded" });
+    expect(card()!.textContent).toContain("This account stopped responding and could not write a checkpoint");
+    expect(buttons().map(button => button.textContent)).toEqual(["Create checkpoint and continue", "Retry this account", "Cancel"]);
+    click("Retry this account");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "retry" });
+
+    show({ kind: "switch-failed", tokens: 150_000, model: opus, account: "" });
+    expect(card()!.textContent).toContain("The checkpoint could not be written");
+    expect(buttons().map(button => button.textContent)).toEqual(["Send anyway", "Cancel"]);
+    expect(card()!.querySelector(".model-select")).toBeNull();
+    click("Send anyway");
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "checkpointDecision", convId: "A", choice: "send" });
+
+    show(null);
+    expect(card()).toBeNull();
+  });
+
+  it("lists subagents waiting on a checkpoint in a red box with their names and choices", () => {
+    const opus = "__oauth__:claude-code::claude-opus-5-5", gemini = "__oauth__:antigravity::gemini-4-argon-high";
+    initial({ activeId: "A", selectedModel: opus });
+    message({ type: "modelsFetched", models: [opus, gemini], modelList: [
+      { id: opus, name: "Claude Opus 5.5", kind: "claude-code", providerName: "Claude Code", options: [] },
+      { id: gemini, name: "Gemini 4 Argon (High)", kind: "antigravity", providerName: "Google Antigravity", options: [] },
+    ] });
+    const box = () => container.querySelector<HTMLElement>(".subagent-checkpoint-box");
+    const rows = () => [...container.querySelectorAll<HTMLElement>(".subagent-checkpoint-row")];
+    const labels = (row: HTMLElement) => [...row.querySelectorAll<HTMLButtonElement>("button.ap-btn")].map(button => button.textContent);
+    const base = { model: opus, account: "", tokens: 90_000 };
+    expect(box()).toBeNull();
+
+    message({ type: "subagentCheckpointPrompt", convId: "A", prompt: { ...base, id: "p1", agentId: "home-04", title: "Remake home 04", kind: "pause-failed" } });
+    message({ type: "subagentCheckpointPrompt", convId: "A", prompt: { ...base, id: "p2", agentId: "home-07", callId: "t7", title: "Remake home 07", kind: "resume-cold" } });
+    expect(box()!.textContent).toContain("2 subagents need a checkpoint decision");
+    expect(rows().map(row => row.querySelector("strong")!.textContent)).toEqual(["Remake home 04", "Remake home 07"]);
+    expect(labels(rows()[0])).toEqual(["Create checkpoint", "Skip checkpoint", "Cancel"]);
+    expect(labels(rows()[1])).toEqual(["Create checkpoint", "Skip checkpoint and continue", "Cancel resume"]);
+
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => rows()[1].querySelector<HTMLElement>(".model-select")!.click());
+    act(() => Array.from(document.body.querySelectorAll<HTMLElement>(".model-picker .model-item")).find(el => el.textContent?.includes("Gemini 4 Argon (High)"))!.click());
+    act(() => [...rows()[1].querySelectorAll<HTMLButtonElement>("button.ap-btn")][0].click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "subagentCheckpointDecision", convId: "A", id: "p2", choice: "checkpoint", model: gemini });
+    act(() => [...rows()[0].querySelectorAll<HTMLButtonElement>("button.ap-btn")][2].click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "subagentCheckpointDecision", convId: "A", id: "p1", choice: "cancel" });
+
+    message({ type: "subagentCheckpointPrompt", convId: "A", id: "p1" });
+    message({ type: "subagentCheckpointPrompt", convId: "A", id: "p2" });
+    expect(box()).toBeNull();
+  });
+
+  it("asks the host for a checkpoint of the open conversation", () => {
+    initial({ activeId: "A" });
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="create-checkpoint"]')!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "createCheckpoint", convId: "A" });
   });
 
   it("follows the host's pause confirmation in the status line and clears it when the run ends", () => {
@@ -1242,5 +1420,85 @@ describe("production chat application lifecycle", () => {
     expect(comp().dataset.draft).toBe("Draft only for tab A");
     expect(comp().dataset.model).toBe("api::model-B");
     expect(comp().dataset.mode).toBe("agent");
+  });
+
+  it("replaces the native tab context menu with Copy conversation ID", () => {
+    initial({ workspaceState: { openTabs: ["A", "B"], drafts: {} } });
+    vi.mocked(vscode.postMessage).mockClear();
+    const tabB = container.querySelector<HTMLElement>('.tab-bar [data-tab-id="B"]')!;
+    const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 10 });
+    act(() => { tabB.dispatchEvent(ev); });
+    expect(ev.defaultPrevented).toBe(true);
+
+    const items = [...container.querySelectorAll<HTMLButtonElement>(".tab-context-menu button")];
+    expect(items.map((b) => b.textContent?.trim())).toEqual(["Copy conversation ID"]);
+    act(() => items[0].click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "copyConversationId", id: "B" });
+    expect(container.querySelector(".tab-context-menu")).toBeNull();
+  });
+
+  describe("tab drag reordering", () => {
+    // jsdom has no layout: lay tabs out as 100px-wide boxes with no gap.
+    const layoutTabs = () => {
+      const bar = container.querySelector<HTMLElement>(".tab-bar")!;
+      bar.getBoundingClientRect = () => ({ left: 0, right: 300, top: 0, bottom: 30, width: 300, height: 30, x: 0, y: 0, toJSON() {} });
+      Object.defineProperty(bar, "scrollWidth", { configurable: true, get: () => 300 });
+      Object.defineProperty(bar, "clientWidth", { configurable: true, get: () => 300 });
+      container.querySelectorAll<HTMLElement>(".tab-bar [data-tab-id]").forEach((tab, i) => {
+        Object.defineProperty(tab, "offsetLeft", { configurable: true, get: () => i * 100 });
+        Object.defineProperty(tab, "offsetWidth", { configurable: true, get: () => 100 });
+      });
+      return bar;
+    };
+    const pointer = (target: EventTarget, type: string, clientX: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, button: 0 });
+      Object.defineProperty(ev, "pointerId", { value: 1 });
+      act(() => { target.dispatchEvent(ev); });
+    };
+    const tab = (id: string) => container.querySelector<HTMLElement>(`.tab-bar [data-tab-id="${id}"]`)!;
+    const savedOrder = () => {
+      const updates = vi.mocked(vscode.postMessage).mock.calls.map(([m]) => m as any).filter((m) => m.type === "updateChatWorkspace" && m.state.openTabs);
+      return updates[updates.length - 1]?.state.openTabs;
+    };
+
+    beforeEach(() => {
+      initial({ workspaceState: { openTabs: ["A", "B", "C"], drafts: {} } });
+      layoutTabs();
+      vi.mocked(vscode.postMessage).mockClear();
+    });
+
+    it("moves the dragged tab to the drop slot, shows a red indicator, and persists the order", () => {
+      pointer(tab("A"), "pointerdown", 50);
+      pointer(window, "pointermove", 70);
+      expect(tab("A").classList.contains("dragging")).toBe(true);
+      pointer(window, "pointermove", 280);
+      const indicator = container.querySelector<HTMLElement>(".tab-drop-indicator")!;
+      expect(indicator.style.display).toBe("block");
+      pointer(window, "pointerup", 280);
+      act(() => tab("A").click());
+
+      expect(indicator.style.display).toBe("none");
+      expect(savedOrder()).toEqual(["B", "C", "A"]);
+      expect(Array.from(container.querySelectorAll<HTMLElement>(".tab-bar [data-tab-id]")).map((t) => t.dataset.tabId)).toEqual(["B", "C", "A"]);
+      expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "selectConversation" }));
+    });
+
+    it("treats a small pointer movement as a normal click", () => {
+      pointer(tab("B"), "pointerdown", 150);
+      pointer(window, "pointermove", 152);
+      pointer(window, "pointerup", 152);
+      act(() => tab("B").click());
+      expect(savedOrder()).toBeUndefined();
+      expect(vscode.postMessage).toHaveBeenCalledWith({ type: "selectConversation", id: "B" });
+    });
+
+    it("cancels the drag on Escape without reordering", () => {
+      pointer(tab("C"), "pointerdown", 250);
+      pointer(window, "pointermove", 20);
+      act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      pointer(window, "pointerup", 20);
+      expect(tab("C").classList.contains("dragging")).toBe(false);
+      expect(savedOrder()).toBeUndefined();
+    });
   });
 });

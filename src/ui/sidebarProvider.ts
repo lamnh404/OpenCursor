@@ -10,9 +10,11 @@
 import * as vscode from "vscode";
 import { SettingsManager } from "../stores/settingsManager";
 import { runAgent } from "../agent/loop";
-import type { CompactionDecision, QuotaWake } from "../agent/loopTypes";
+import type { CheckpointDecision, CompactionDecision, QuotaWake, SubagentCheckpointDecision, SubagentCheckpointRequest, SubagentCheckpointWriter } from "../agent/loopTypes";
 import { getThinkingLevels } from "../agent/oauth/protocols/providers/thinkingLevels.js";
-import { AgentEvent, Mode, Attachment } from "../agent/types";
+import { AgentEvent, Mode, Attachment, type Step } from "../agent/types";
+import { stepsTokens } from "../agent/contextEconomy";
+import { restoreContext, truncateContext } from "../agent/contextState";
 import { listModels, generateTitle, pickModel, completeText } from "../agent/provider";
 import { buildComposerPrompt, matchSelectedModels, parseComposition, type Composition } from "../agent/teamComposer";
 import { cleanRefinedText, protectMentions, REFINE_SYSTEM_PROMPT, restoreMentions } from "../agent/promptRefiner";
@@ -30,13 +32,13 @@ import * as oauth from "../agent/oauth";
 import { recordUsage } from "../stores/usageStore";
 import { DEFAULT_APPROVAL, evaluateApproval, deniedSubject, actionTypeForCall, actionTypesForCall, subjectFor, type ApprovalActionType, type ApprovalMode, type ApprovalPolicy } from "../agent/approvalPolicy";
 import { stripModelScope, suggestPattern } from "./sidebar/approvalSuggest";
-import type { PendingApproval, QuotaResumeOptions, RunSession } from "./sidebar/session";
+import type { CheckpointPrompt, PendingApproval, QuotaResumeOptions, RunSession, SubagentCheckpointPrompt } from "./sidebar/session";
 import { runHooks, runBlockingHooks } from "../integrations/hooksRunner";
 import { findWorkspaceRoot, getWorkspaceRoot, safePath, withWorkspaceRoot } from "../context/workspaceUtils";
 import { agentTouchedPaths } from "../shared/touchedPaths";
 import { allPersonas, getPersona } from "../agent/personas";
 import { pendingChanges, computeHunks } from "../stores/pendingChanges";
-import { applyEvent, closeTrailingThinking, forceSettleOpenWork, parseMentionTokens, reopenInterruptedWorkForResume, renderMentionTokens, setQuestionAnswers, turnsToTranscript, type AgentEvent as SharedAgentEvent, type Turn } from "../shared/turns";
+import { applyEvent, closeTrailingThinking, dropOpenCheckpoints, forceSettleOpenWork, parseMentionTokens, reopenInterruptedWorkForResume, renderMentionTokens, setQuestionAnswers, turnsToTranscript, type AgentEvent as SharedAgentEvent, type Turn } from "../shared/turns";
 import { resolveFileIcon, invalidateFileIconCache } from "./fileIcons";
 import {
   searchFilesAndFolders, searchCommits, searchDocSources, searchTerminals,
@@ -49,6 +51,8 @@ import { RunJournal } from "../stores/runJournal";
 import { workspaceStorageDirectory } from "./sidebar/storage";
 import { createConversationWorktree } from "../integrations/worktrees";
 import { reviewInstructions, type QueuedMessage, type ReviewTarget, type GoalStatus, type ChatWorkspaceState } from "../shared/chatSession";
+import { buildContinuationMessage, carryCollaborators, checkpointDirectory, decideAccountSwitch, IDLE_CHECKPOINT_MIN_TOKENS, idleCheckpointDelay, isCacheCold, readCheckpoint, type CheckpointRecord, type ContinuationReason } from "../agent/checkpoint";
+import type { ContinuationInfo } from "../shared/turns";
 
 /** Chat links may only open ordinary web pages. */
 function isWebUrl(value: unknown): value is string {
@@ -74,6 +78,18 @@ function withThinkingLevels(list: ModelDef[]): (ModelDef & { thinkingLevels?: st
     const levels = getThinkingLevels(kind ?? "", m.modelId ?? stripModelScope(m.id));
     return levels?.length ? { ...m, thinkingLevels: [...levels] } : m;
   });
+}
+
+/** The request that opens a continuation; `account: ""` = Auto, `servingAccount` = the account the work moves to. */
+interface ContinuationRequest { text?: string; attachments?: Attachment[]; model?: string; mode?: Mode; account?: string; requestId?: string; servingAccount?: string }
+
+/** An open decision card. `item` is the request it holds back; `resolve` answers a run waiting on a forced switch. */
+interface CheckpointCard {
+  prompt: CheckpointPrompt;
+  item?: QueuedMessage;
+  request?: ContinuationRequest;
+  resolve?: (decision: CheckpointDecision) => void;
+  busy?: boolean;
 }
 
 export class SidebarProvider implements vscode.WebviewViewProvider {
@@ -140,6 +156,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
   public async dispose(): Promise<void> {
     this._disposed = true;
+    for (const id of [...this._idleTimers.keys()]) this._clearIdleCheckpoint(id);
     for (const id of this._sessions.keys()) { this._queuePaused.add(id); this._cancelSession(id); }
     await Promise.allSettled([...this._sessions.values()].map((session) => session.done));
     await Promise.allSettled([...this._queueWorkers.values()]);
@@ -178,6 +195,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     const convMeta = this._store.getMetadata(id);
     const effectiveModel = data.model ?? convMeta?.model ?? this.settingsManager.getSettings().model;
     const effectiveMode = data.mode ?? convMeta?.mode ?? this._currentMode;
+    // The message returned to the composer is being sent again; its old offer no longer applies.
+    if (this._checkpointPrompts.get(id)?.prompt.kind === "switch-failed") this._closeCheckpointPrompt(id);
     if (convMeta && (convMeta.model !== effectiveModel || convMeta.mode !== effectiveMode)) {
       await this._store.update(id, { model: effectiveModel, mode: effectiveMode });
     }
@@ -210,6 +229,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         if (!next || next.status !== "queued") break;
         const live = this._sessions.get(id);
         if (live) { await live.done; continue; }
+        if (!next.continuation && !next.resume && !next.resume429 && !next.skipCheckpointRoute && await this._routeQueued(id, next) === "handled") break;
         await this._store.updateQueue(id, (queue) => queue.map((item) => item.id === next.id ? { ...item, status: "running", startedAt: Date.now(), error: undefined } : item));
         // Queue controls can arrive while the durable running claim is flushing.
         if (this._disposed || this._queuePaused.has(id) || this._queueActions.has(id)) {
@@ -222,7 +242,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         let failure: string | undefined;
         try {
           const prompt = next.resume && !next.resume429 ? `Continue this interrupted request. First reconcile the current files and conversation with work already completed. Do not blindly repeat commands or external side effects. Complete only the remaining work.\n\nOriginal request:\n${next.text}` : next.text;
-          result = await this._handleMessage(prompt, next.attachments, { convId: id, model: next.model, mode: next.mode, runId: next.id, resumeFromCheckpoint: !!next.resume429 });
+          result = await this._handleMessage(prompt, next.attachments, { convId: id, model: next.model, mode: next.mode, runId: next.id, resumeFromCheckpoint: !!next.resume429, continuation: next.continuation });
         } catch (error) {
           failure = error instanceof Error ? error.message : String(error);
           logError("queue.run", error, { conversationId: id });
@@ -239,6 +259,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           const latest = this._store.get(id);
           if (latest) await this._store.update(id, { queue: (latest.queue ?? []).filter((item) => item.id !== next.id),
             runEvents: capRunEvents([...latest.runEvents ?? [], { runId: next.id, type: "queue.finished", at: Date.now() }]) });
+          if (await this._consumeHandoff(id)) break;
         } else {
           await this._store.updateQueue(id, (queue) => queue.map((item) => item.id === next.id ? { ...item, status: result === "cancelled" ? "interrupted" : "failed", error: failure ?? (result === "cancelled" ? "Request stopped. Resume to continue remaining work." : "Request did not finish. Check the conversation before retrying.") } : item));
           this._queuePaused.add(id);
@@ -366,6 +387,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         if (index >= 0 && other >= 0 && other < queue.length && queue[other].status !== "running") [queue[index], queue[other]] = [queue[other], queue[index]];
         return queue;
       });
+    }
+    // A card holding the request that just left the queue has nothing left to decide.
+    const card = this._checkpointPrompts.get(id);
+    if ((action === "remove" || action === "edit") && card?.prompt.kind === "cold-send" && card.item?.id === requestId) {
+      this._closeCheckpointPrompt(id);
+      this._queuePaused.delete(id);
     }
     this._sendWorkflowState();
   }
@@ -613,6 +640,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           for (const mention of this._pendingMentions.splice(0)) this._view?.webview.postMessage({ type: "insertMention", mention });
           // Model listing hits the network (up to 30 s per provider); it must not
           // hold back readiness, or Add to Chat mentions stay queued until it ends.
+          this._postCheckpointPrompts();
           await this._handleFetchModels();
           break;
         case "sendMessage":
@@ -646,9 +674,16 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           await this._selectConversation(fork.id);
           break;
         }
+        case "copyConversationId":
+          if (typeof data.id === "string" && this._store.has(data.id)) {
+            await vscode.env.clipboard.writeText(data.id);
+            void vscode.window.showInformationMessage(`Copied conversation ID: ${data.id}`);
+          }
+          break;
         case "archiveConversation":
           if (this._sessions.has(data.id)) throw new Error("Stop the active run before archiving this conversation.");
           await this._store.update(data.id, { archivedAt: data.archived === false ? undefined : Date.now() });
+          if (data.archived !== false) this._closeCheckpointPrompt(data.id);
           if (this._activeId === data.id && data.archived !== false) await this._newConversation();
           this._sendConversations();
           break;
@@ -704,6 +739,15 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
             model: typeof data.model === "string" && data.model ? data.model : undefined,
             account: this._accountChoice(data.account),
           });
+          break;
+        case "estimateResend": {
+          const estimate = typeof data.convId === "string" && Number.isInteger(data.index)
+            ? this._estimateResend(data.convId, data.index, String(data.text ?? "")) : undefined;
+          this._view?.webview.postMessage({ type: "resendEstimate", requestId: data.requestId, ...(estimate ?? { tokens: 0, cacheWarm: false, changes: 0, missing: true }) });
+          break;
+        }
+        case "editPrevious":
+          await this._editPrevious(data);
           break;
         case "revertToMessage": {
           if (this._activeId && this._store.has(this._activeId)) {
@@ -920,6 +964,26 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         }
         case "openFile":
           await this._openFile(data.path, data.startLine, data.endLine, typeof data.convId === "string" ? data.convId : undefined);
+          break;
+        case "openCheckpoint":
+          if (typeof data.path === "string") await this._openFile(data.path);
+          break;
+        case "createCheckpoint":
+          void this.createCheckpoint(typeof data.convId === "string" ? data.convId : undefined);
+          break;
+        case "subagentCheckpointDecision":
+          void this._resolveSubagentCheckpoint(typeof data.convId === "string" ? data.convId : undefined, data.id, {
+            choice: data.choice,
+            model: typeof data.model === "string" && data.model ? data.model : undefined,
+            account: this._accountChoice(data.account),
+          }).catch(error => logError("subagent.checkpoint-decision", error, { conversationId: data.convId }));
+          break;
+        case "checkpointDecision":
+          void this._resolveCheckpointPrompt(typeof data.convId === "string" ? data.convId : undefined, {
+            choice: data.choice,
+            model: typeof data.model === "string" && data.model ? data.model : undefined,
+            account: this._accountChoice(data.account),
+          }).catch(error => logError("checkpoint.decision", error, { conversationId: data.convId }));
           break;
         case "getFileIcon": {
           const icon = resolveFileIcon(data.filename);
@@ -1282,6 +1346,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       approvalPolicy: this._approvalPolicy(),
       activeId: this._activeId,
       turns: activeTurns,
+      previous: this._previousFor(this._activeId),
       usedTokens: active?.usedTokens,
       oauthAccountId: active?.oauthAccountId ?? "",
       oauthAccounts: this._oauthAccountChoices(),
@@ -1333,6 +1398,21 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   }
 
   /** Authoritative turns for a conversation: live session turns if running, else stored. */
+  /** Earlier conversations in a continuation chain, oldest first, shown read-only above the current one. */
+  private _previousFor(convId?: string): { id: string; title: string; turns: Turn[] }[] {
+    const chain: { id: string; title: string; turns: Turn[] }[] = [];
+    const seen = new Set(convId ? [convId] : []);
+    let from = convId ? this._store.get(convId)?.continuedFrom : undefined;
+    while (from && !seen.has(from)) {
+      seen.add(from);
+      const conv = this._store.get(from);
+      if (!conv) break;
+      chain.unshift({ id: from, title: conv.title, turns: this._turnsFor(from) });
+      from = conv.continuedFrom;
+    }
+    return chain;
+  }
+
   private _turnsFor(convId?: string): Turn[] {
     if (!convId) return [];
     const live = this._sessions.get(convId);
@@ -1347,9 +1427,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
    * the caller with the new text/model. Steps align by counting user steps: keep
    * everything before the Nth user step, where N = user turns before `turnIndex`.
    */
-  private async _truncateConversation(convId: string, turnIndex: number) {
-    const conv = this._store.get(convId);
-    if (!conv) return;
+  /** Turns and model-history steps that remain when a conversation is cut at `turnIndex`. */
+  private _truncated(conv: { turns: Turn[]; steps: Step[] }, turnIndex: number): { turns: Turn[]; steps: Step[] } {
     const turns = conv.turns.slice(0, turnIndex);
     // Count user turns kept — that's how many user steps to keep.
     const keepUserSteps = turns.filter((t) => t.role === "user").length;
@@ -1363,8 +1442,71 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         seen++;
       }
     }
-    const steps = conv.steps.slice(0, cut);
-    await this._store.update(convId, { turns, steps, contextState: undefined });
+    return { turns, steps: conv.steps.slice(0, cut) };
+  }
+
+  private async _truncateConversation(convId: string, turnIndex: number) {
+    const conv = this._store.get(convId);
+    if (!conv) return;
+    const { turns, steps } = this._truncated(conv, turnIndex);
+    // Keep the newest compaction that predates the cut so the next run resends its summary, not the whole history.
+    await this._store.update(convId, { turns, steps, contextState: truncateContext(steps, conv.contextState) });
+  }
+
+  /** Pending file changes in a conversation made at or after `turnIndex`. */
+  private _changesSince(convId: string, turnIndex: number): number {
+    const scope = { conversationId: convId };
+    return pendingChanges.list(scope).filter((c) =>
+      Math.max(-1, ...pendingChanges.snapshots(c.path, scope).map((s) => s.owner?.turnIndex ?? -1)) >= turnIndex).length;
+  }
+
+  /** What resending from a message in an earlier (continued) conversation would cost. */
+  private _estimateResend(convId: string, turnIndex: number, text: string): { tokens: number; cacheWarm: boolean; changes: number } | undefined {
+    const conv = this._store.get(convId);
+    if (!conv) return undefined;
+    const steps = this._truncated(conv, turnIndex).steps;
+    // What the run will actually send: the newest still-valid compaction plus later messages.
+    const kept = stepsTokens(restoreContext(steps, truncateContext(steps, structuredClone(conv.contextState))));
+    // The system prompt and tool schemas are not stored; infer them from the last real request.
+    const last = conv.contextState?.lastPromptTokens ?? conv.usedTokens ?? 0;
+    const overhead = Math.max(0, last - stepsTokens(restoreContext(conv.steps, structuredClone(conv.contextState))));
+    const state = conv.contextState;
+    const cacheWarm = !!state?.lastPromptAt && !isCacheCold(state.lastPromptAt, state.cacheTtlMs ?? 300_000);
+    return { tokens: kept + overhead + Math.ceil(text.length / 4), cacheWarm, changes: this._changesSince(convId, turnIndex) };
+  }
+
+  /**
+   * Edit, resend or revert a message in an earlier conversation of the visible chain.
+   * Like editing any earlier message, everything after it leaves the tab: the newer
+   * continuations are archived (recoverable from History) and the tab switches to `convId`.
+   */
+  private async _editPrevious(data: { fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; mode?: string; revertFiles?: boolean; restore?: boolean }) {
+    const later: string[] = [];
+    for (let id: string | undefined = data.fromConvId; id && id !== data.convId; id = this._store.getMetadata(id)?.continuedFrom) {
+      if (later.includes(id)) break;
+      later.push(id);
+    }
+    if (!this._store.has(data.convId) || this._store.getMetadata(later.at(-1) ?? "")?.continuedFrom !== data.convId) {
+      throw new Error("That message is not part of this conversation's history.");
+    }
+    if ([data.convId, ...later].some((id) => this._sessions.has(id))) throw new Error("Stop the active run before editing an earlier message.");
+    for (const id of later) {
+      this._clearIdleCheckpoint(id);
+      await this._store.update(id, { archivedAt: Date.now() });
+    }
+    if (data.restore) {
+      if (data.revertFiles) await pendingChanges.rejectAll({ conversationId: data.convId, fromTurnIndex: data.fromIndex });
+      await this._truncateConversation(data.convId, data.fromIndex);
+    }
+    this._view?.webview.postMessage({ type: "conversationRedirected", from: data.fromConvId, to: data.convId, fromTurns: this._turnsFor(data.fromConvId) });
+    await this._selectConversation(data.convId);
+    if (data.restore) {
+      this._view?.webview.postMessage({ type: "queueDraft", convId: data.convId, draft: { text: data.text, attachments: data.attachments?.length ? data.attachments : undefined } });
+      return;
+    }
+    await this._handleMessage(data.text, data.attachments, {
+      convId: data.convId, fromIndex: data.fromIndex, model: data.model, mode: data.mode, revertFiles: data.revertFiles,
+    });
   }
 
   private _sendConversations() {
@@ -1426,6 +1568,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       type: "loadConversation",
       activeId: id,
       turns,
+      previous: this._previousFor(id),
       personaId: conv.personaId ?? features.activePersonaId,
       selectedModel,
       mode,
@@ -1438,11 +1581,14 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     this._sendConversations();
     this._sendWorkflowState();
     this._sendPendingChanges();
+    const card = this._checkpointPrompts.get(id);
+    if (card) this._view?.webview.postMessage({ type: "checkpointPrompt", convId: id, prompt: card.prompt });
   }
 
   private async _deleteConversation(id: string) {
     this._deleting.add(id);
     this._queuePaused.add(id);
+    this._closeCheckpointPrompt(id);
     try {
       const session = this._sessions.get(id);
       this._cancelSession(id);
@@ -1664,6 +1810,63 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     session?.compactionWaiters?.get(callId ?? "")?.(decision);
   }
 
+  private _postSubagentCheckpoint(convId: string, prompt: SubagentCheckpointPrompt | null, id?: string): void {
+    this._view?.webview.postMessage({ type: "subagentCheckpointPrompt", convId, ...(prompt ? { prompt } : { id }) });
+  }
+
+  /**
+   * Hold a subagent until the user decides about its missing checkpoint. The
+   * chat it belongs to is brought into view so the red box inside its Task
+   * card is seen; the run waits, other subagents keep working.
+   */
+  private _waitForSubagentCheckpointDecision(convId: string, session: RunSession, request: SubagentCheckpointRequest, write: SubagentCheckpointWriter, signal: AbortSignal): Promise<SubagentCheckpointDecision> {
+    return new Promise((resolve, reject) => {
+      const abortError = () => Object.assign(new Error("cancelled"), { name: "AbortError" });
+      if (signal.aborted) { reject(abortError()); return; }
+      const prompts = session.subagentCheckpoints ?? (session.subagentCheckpoints = new Map());
+      const prompt: SubagentCheckpointPrompt = { id: `sck_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, ...request };
+      const close = () => {
+        prompts.delete(prompt.id);
+        signal.removeEventListener("abort", onAbort);
+        this._postSubagentCheckpoint(convId, null, prompt.id);
+      };
+      const onAbort = () => { close(); reject(abortError()); };
+      prompts.set(prompt.id, { prompt, write, resolve: (decision: SubagentCheckpointDecision) => { close(); resolve(decision); } });
+      signal.addEventListener("abort", onAbort, { once: true });
+      this._postSubagentCheckpoint(convId, prompt);
+      void this._focusConversation(convId).catch(error => logError("subagent.checkpoint-focus", error, { conversationId: convId }));
+    });
+  }
+
+  /** Show the chat view on a conversation that needs the user. */
+  private async _focusConversation(convId: string): Promise<void> {
+    if (this._disposed) return;
+    await vscode.commands.executeCommand("ocursor.chatView.focus");
+    if (this._activeId !== convId && this._store.has(convId)) await this._selectConversation(convId);
+  }
+
+  private async _resolveSubagentCheckpoint(convId: string | undefined, promptId: unknown, decision: { choice?: unknown; model?: string; account?: string }): Promise<void> {
+    const session = convId ? this._sessions.get(convId) : undefined;
+    const entry = typeof promptId === "string" ? session?.subagentCheckpoints?.get(promptId) : undefined;
+    if (!convId || !entry || entry.prompt.busy) return;
+    if (decision.choice === "skip") { entry.resolve({ action: "skip" }); return; }
+    if (decision.choice === "cancel") { entry.resolve({ action: "cancel" }); return; }
+    if (decision.choice !== "checkpoint") return;
+    entry.prompt = { ...entry.prompt, busy: true, error: undefined };
+    this._postSubagentCheckpoint(convId, entry.prompt);
+    let result: { record?: CheckpointRecord; error?: string };
+    try {
+      result = await entry.write({ model: decision.model, account: decision.account });
+    } catch (error) {
+      result = { error: error instanceof Error ? error.message : String(error) };
+    }
+    // The run stopped meanwhile; its abort already closed the box.
+    if (session?.subagentCheckpoints?.get(entry.prompt.id) !== entry) return;
+    if (result.record) { entry.resolve({ action: "checkpoint", record: result.record }); return; }
+    entry.prompt = { ...entry.prompt, busy: false, error: result.error ?? "The checkpoint could not be written." };
+    this._postSubagentCheckpoint(convId, entry.prompt);
+  }
+
   /**
    * Validate an account choice from the webview: "" = Auto, a connected account
    * id = pin, anything else (absent, unknown) = leave the chat's choice alone.
@@ -1698,6 +1901,467 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       }
     }
     if (opts?.account !== undefined) await this._setConversationAccount(id, opts.account, true);
+  }
+
+  /** Checkpoints live in the workspace so the agent can read earlier ones with its normal tools. */
+  private _checkpointDirFor(convId: string): string {
+    const meta = this._store.getMetadata(convId);
+    const root = meta?.workspaceRoot ?? findWorkspaceRoot() ?? this.context.globalStorageUri.fsPath;
+    return checkpointDirectory(path.join(root, ".opencursor", "checkpoints"), meta?.checkpointChain ?? convId);
+  }
+
+  /** A cold conversation with a checkpoint newer than its last reply continues elsewhere. */
+  private _coldContinuation(convId: string): CheckpointRecord | undefined {
+    if (this.featureStore.get().coldStartCheckpoints === false || this._sessions.has(convId)) return undefined;
+    const conv = this._store.get(convId);
+    const state = conv?.contextState;
+    const record = state?.savedCheckpoint ?? state?.idleCheckpoint;
+    if (!conv || !record || !state?.lastPromptAt || !state.cacheTtlMs) return undefined;
+    if (conv.queue?.some(item => item.status !== "queued")) return undefined;
+    // Writing the checkpoint read (and so renewed) the cached prefix; until that
+    // renewal lapses a plain resend is still cheaper than a fresh conversation.
+    if (record.at < state.lastPromptAt || !isCacheCold(record.at, state.cacheTtlMs)) return undefined;
+    return record;
+  }
+
+  /**
+   * Continue a conversation in a new, linked one that starts from a checkpoint
+   * instead of resending the full (no longer cached) history. Paused subagents
+   * move with their ids so the new parent can resume them.
+   */
+  private async _continueConversation(fromId: string, reason: ContinuationReason, record: CheckpointRecord, request?: ContinuationRequest): Promise<string | undefined> {
+    const from = this._store.get(fromId);
+    const checkpoint = from ? await readCheckpoint(record.path) : undefined;
+    if (!from || !checkpoint) return undefined;
+    // The conversation being left must not pay for an idle checkpoint nobody will use.
+    this._clearIdleCheckpoint(fromId);
+    const { agents: carriedAgents, carried } = await carryCollaborators(from.contextState?.agents);
+    const servingAccount = request?.servingAccount;
+    const servingKind = servingAccount?.slice(0, servingAccount.indexOf(":") + 1);
+    // Unpinned subagents on the chat's provider follow it to the new account; pinned ones and other providers stay.
+    const agents = servingAccount
+      ? carriedAgents.map(agent => !agent.oauthAccountId && (!agent.servingAccount || agent.servingAccount.startsWith(servingKind!)) ? { ...agent, servingAccount } : agent)
+      : carriedAgents;
+    const created = await this._store.create(from.personaId);
+    const id = created.id;
+    const model = request?.model ?? from.model;
+    const mode = request?.mode ?? from.mode;
+    const account = request?.account !== undefined ? request.account || undefined : from.oauthAccountId;
+    await this._store.update(id, {
+      title: from.title.replace(/ \(continued\)$/, "") + " (continued)",
+      model, mode, oauthAccountId: account, workspaceRoot: from.workspaceRoot,
+      continuedFrom: fromId, checkpointChain: from.checkpointChain ?? fromId,
+      // Only a conversation that starts after waiting out the reset ignores the quota rule.
+      quotaGuard: reason === "quota-guard" ? false : undefined,
+      contextState: agents.length || servingAccount ? { ...(agents.length ? { agents } : {}), ...(servingAccount ? { servingAccount } : {}) } : undefined,
+    });
+    // The old conversation no longer owns these agents or its saved checkpoint.
+    if (from.contextState) {
+      await this._store.update(fromId, { contextState: { ...from.contextState, savedCheckpoint: undefined, idleCheckpoint: undefined, handoff: undefined } });
+    }
+    const text = buildContinuationMessage({
+      reason, checkpoint, checkpointPath: record.path, checkpointDir: path.dirname(record.path), agents: carried, request: request?.text,
+    });
+    const continuation = { from: fromId, title: from.title, reason };
+    // Requests queued behind the paused run belong to the continuation now.
+    const moved = (from.queue ?? []).filter(item => item.status === "queued" && item.id !== request?.requestId);
+    const leaving = new Set([...moved.map(item => item.id), ...(request?.requestId ? [request.requestId] : [])]);
+    if ((from.queue ?? []).some(item => leaving.has(item.id))) await this._store.updateQueue(fromId, queue => queue.filter(item => !leaving.has(item.id)));
+    await this._store.enqueue(id, { id: request?.requestId ?? randomUUID(), text, attachments: request?.attachments, model, mode, createdAt: Date.now(), status: "queued", continuation });
+    for (const item of moved) await this._store.enqueue(id, item);
+    if (this._activeId === fromId) {
+      this._view?.webview.postMessage({ type: "conversationRedirected", from: fromId, to: id, fromTurns: this._turnsFor(fromId) });
+      await this._selectConversation(id);
+    } else {
+      this._sendConversations();
+    }
+    void this._drainQueue(id);
+    this._sendWorkflowState();
+    return id;
+  }
+
+  /** A run that ended with a handoff (quota reset, or a move to another account) continues in a fresh conversation. */
+  private async _consumeHandoff(id: string): Promise<string | undefined> {
+    const handoff = this._store.get(id)?.contextState?.handoff;
+    if (!handoff) return undefined;
+    const next = await this._continueConversation(id, handoff.reason, handoff.checkpoint, { model: handoff.model, account: handoff.account, servingAccount: handoff.servingAccount });
+    if (!next) {
+      const state = this._store.get(id)?.contextState;
+      if (state) await this._store.update(id, { contextState: { ...state, handoff: undefined } });
+    }
+    this._sendWorkflowState();
+    return next;
+  }
+
+  private _checkpointPrompts = new Map<string, CheckpointCard>();
+
+  private _postCheckpointPrompts(): void {
+    for (const [convId, entry] of this._checkpointPrompts) this._view?.webview.postMessage({ type: "checkpointPrompt", convId, prompt: entry.prompt });
+    for (const [convId, session] of this._sessions) {
+      for (const entry of session.subagentCheckpoints?.values() ?? []) this._postSubagentCheckpoint(convId, entry.prompt);
+    }
+  }
+
+  private _openCheckpointPrompt(convId: string, entry: CheckpointCard): void {
+    this._checkpointPrompts.set(convId, entry);
+    this._view?.webview.postMessage({ type: "checkpointPrompt", convId, prompt: entry.prompt });
+  }
+
+  private _closeCheckpointPrompt(convId: string): void {
+    if (this._checkpointPrompts.delete(convId)) this._view?.webview.postMessage({ type: "checkpointPrompt", convId, prompt: null });
+  }
+
+  /**
+   * Decide, when a queued request's turn comes, whether it runs here or first
+   * needs a checkpoint: the account changed since the last reply, or the
+   * prompt cache expired. "handled" means the request was moved, returned to
+   * the composer, or is held by a decision card.
+   */
+  private async _routeQueued(id: string, item: QueuedMessage): Promise<"run" | "handled"> {
+    const open = this._checkpointPrompts.get(id);
+    // The card already holds this request, and may be writing its checkpoint; asking again would pay for a second one.
+    if (open?.prompt.kind === "cold-send" && open.item?.id === item.id) {
+      this._queuePaused.add(id);
+      return "handled";
+    }
+    const conv = this._store.get(id);
+    const state = conv?.contextState;
+    if (!conv || !state?.lastPromptAt || this.featureStore.get().coldStartCheckpoints === false) return "run";
+    const lastPromptAt = state.lastPromptAt;
+    const model = item.model ?? this._conversationModelAndMode(conv).selectedModel;
+    // A local model has no priced cache and cannot write a checkpoint.
+    if (this._localModel(model)) return "run";
+    const serving = state.servingAccount;
+    const pinned = conv.oauthAccountId;
+    let target: string | undefined;
+    if (serving) {
+      const kind = await this._resolveProviderForModel(model, { load: false }).then(prov => prov.oauthKind, () => undefined);
+      // A different provider has no cache to carry over; that is not an account switch.
+      if (kind && serving.startsWith(`${kind}:`)) target = pinned?.startsWith(`${kind}:`) ? pinned : oauth.previewAccount(kind, serving);
+    }
+    const switched = !!serving && !!target && serving !== target;
+    const cache = state.accountCache ?? {};
+    const to = switched ? cache[target!] : undefined;
+    const decision = switched
+      ? decideAccountSwitch({ from: cache[serving!], to, contextTokens: state.lastPromptTokens ?? 0,
+        tokensSince: to ? Math.ceil(stepsTokens((conv.steps ?? []).slice(to.steps)) * (state.promptTokenRatio ?? 1)) : 0 })
+      : state.cacheTtlMs && isCacheCold(lastPromptAt, state.cacheTtlMs) ? "cold" : "continue";
+    if (decision === "continue") return "run";
+
+    const request = { text: item.text, attachments: item.attachments, model: item.model, mode: item.mode, requestId: item.id,
+      ...(switched ? { account: pinned ?? "", servingAccount: target } : {}) };
+    const prompt = { tokens: state.lastPromptTokens ?? 0, model, account: pinned ?? "" };
+    const stillQueued = () => !!this._store.getMetadata(id)?.queue?.some(entry => entry.id === item.id && entry.status === "queued");
+
+    const stored = state.savedCheckpoint ?? state.idleCheckpoint;
+    const fresh = stored && stored.at >= lastPromptAt ? stored : undefined;
+
+    if (decision === "checkpoint") {
+      // A checkpoint written since the last reply already covers this history.
+      if (fresh && await this._continueConversation(id, "account-switch", fresh, request)) return "handled";
+      const record = await this._writeCheckpointNow(id, { reason: "account-switch", account: serving }).catch((error) => {
+        logError("checkpoint.account-switch", error, { conversationId: id });
+        return undefined;
+      });
+      if (!stillQueued()) return "handled";
+      if (record && await this._continueConversation(id, "account-switch", record, request)) return "handled";
+      // The message is not sent at full price behind the user's back: it goes back to the composer.
+      this._queuePaused.add(id);
+      await this._returnToComposer(id, item);
+      this._openCheckpointPrompt(id, { prompt: { kind: "switch-failed", ...prompt }, item });
+      this._sendWorkflowState();
+      return "handled";
+    }
+
+    // The new account never saw the cached prefix, so the checkpoint is used even while its own write is still warm.
+    const record = switched ? fresh : this._coldContinuation(id);
+    if (record) {
+      this._clearIdleCheckpoint(id);
+      if (await this._continueConversation(id, record.reason ?? "idle", record, request)) return "handled";
+    } else if (fresh) return "run";
+    if ((state.lastPromptTokens ?? 0) < IDLE_CHECKPOINT_MIN_TOKENS) return "run";
+    this._queuePaused.add(id);
+    this._openCheckpointPrompt(id, { prompt: { kind: "cold-send", ...prompt }, item, request });
+    return "handled";
+  }
+
+  /** Take a request out of the queue and put its text back in the composer, saved first so a reload keeps it. */
+  private async _returnToComposer(id: string, item: QueuedMessage): Promise<void> {
+    await this._setDraft(id, { text: item.text, attachments: item.attachments ?? [] });
+    await this._store.updateQueue(id, queue => queue.filter(entry => entry.id !== item.id));
+  }
+
+  private async _setDraft(id: string, draft: { text: string; attachments: Attachment[] }): Promise<void> {
+    const key = this.featureStore.get().perTabDrafts !== false ? id : "\u0000shared";
+    await this._store.setWorkspaceState({ drafts: { ...this._store.getWorkspaceState().drafts, [key]: draft } });
+    this._view?.webview.postMessage({ type: "queueDraft", convId: id, draft });
+  }
+
+  /** Hold a run whose account failed and could not checkpoint until the user picks who writes it. */
+  private _waitForCheckpointDecision(convId: string, info: { tokens: number; error: string }, signal: AbortSignal): Promise<CheckpointDecision> {
+    return new Promise((resolve, reject) => {
+      const abortError = () => Object.assign(new Error("cancelled"), { name: "AbortError" });
+      if (signal.aborted) { reject(abortError()); return; }
+      const conv = this._store.get(convId);
+      const onAbort = () => {
+        if (this._checkpointPrompts.get(convId) === entry) this._closeCheckpointPrompt(convId);
+        reject(abortError());
+      };
+      const entry = {
+        prompt: { kind: "forced-switch" as const, tokens: info.tokens, model: this._conversationModelAndMode(conv).selectedModel, account: conv?.oauthAccountId ?? "", error: info.error },
+        resolve: (decision: CheckpointDecision) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(decision);
+        },
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this._openCheckpointPrompt(convId, entry);
+    });
+  }
+
+  private async _resolveCheckpointPrompt(convId: string | undefined, decision: { choice?: unknown; model?: string; account?: string }): Promise<void> {
+    const id = convId ?? this._activeId;
+    const entry = id ? this._checkpointPrompts.get(id) : undefined;
+    if (!id || !entry) return;
+    const { kind } = entry.prompt;
+    const forced = kind === "forced-switch";
+    if (decision.choice === "cancel" && forced) {
+      // Stopping the run aborts the wait, which closes the card.
+      void this._stopRun(id);
+      return;
+    }
+    if (entry.busy) return;
+    const release = () => {
+      this._closeCheckpointPrompt(id);
+      // Only a card that held a request back paused the queue.
+      if (kind !== "cold-send" && kind !== "switch-failed") return;
+      this._queuePaused.delete(id);
+      void this._drainQueue(id);
+      this._sendWorkflowState();
+    };
+    const item = entry.item;
+    const held = () => !!item && !!this._store.getMetadata(id)?.queue?.some(queued => queued.id === item.id && queued.status === "queued");
+    // The held request was removed or run from the queue row; nothing is left to decide.
+    if (kind === "cold-send" && !held()) { release(); return; }
+
+    if (decision.choice === "cancel") {
+      if (kind === "cold-send" && item) await this._returnToComposer(id, item);
+      release();
+      return;
+    }
+    if (decision.choice === "retry") {
+      if (!forced) return;
+      this._closeCheckpointPrompt(id);
+      entry.resolve?.({ action: "retry" });
+      return;
+    }
+    if (decision.choice === "send") {
+      if (!item || (kind !== "cold-send" && kind !== "switch-failed")) return;
+      if (kind === "cold-send") {
+        await this._store.updateQueue(id, queue => queue.map(queued => queued.id === item.id ? { ...queued, skipCheckpointRoute: true } : queued));
+      } else {
+        await this._store.enqueue(id, { ...item, status: "queued", startedAt: undefined, error: undefined, skipCheckpointRoute: true });
+        await this._setDraft(id, { text: "", attachments: [] });
+      }
+      release();
+      return;
+    }
+    if (decision.choice !== "checkpoint" || kind === "switch-failed") return;
+
+    entry.busy = true;
+    let record: CheckpointRecord | undefined;
+    try {
+      record = await this._writeCheckpointNow(id, forced
+        // The writer is not pinned back to the failing account; on Auto it may still be chosen once it recovers.
+        ? { reason: "account-switch", model: decision.model ?? entry.prompt.model, account: decision.account, duringRun: true }
+        // The model shown on the card is the one that writes, picked or not.
+        : { reason: kind === "cold-send" ? "idle" : "manual", model: decision.model ?? entry.prompt.model, account: decision.account });
+    } catch (error) {
+      logError("checkpoint.decision", error, { conversationId: id });
+    }
+    if (this._checkpointPrompts.get(id) !== entry) return;
+    entry.busy = false;
+    let done = !!record;
+    if (record && forced) {
+      this._closeCheckpointPrompt(id);
+      entry.resolve?.({ action: "checkpoint", record });
+      return;
+    }
+    if (record && kind === "cold-send") {
+      if (!held()) { release(); return; }
+      this._clearIdleCheckpoint(id);
+      done = !!await this._continueConversation(id, record.reason ?? "idle", record, entry.request);
+    }
+    if (done) { release(); return; }
+    entry.prompt = { ...entry.prompt, error: "The checkpoint could not be written." };
+    this._view?.webview.postMessage({ type: "checkpointPrompt", convId: id, prompt: entry.prompt });
+  }
+
+  private _idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private _clearIdleCheckpoint(convId: string): void {
+    const timer = this._idleTimers.get(convId);
+    if (timer) clearTimeout(timer);
+    this._idleTimers.delete(convId);
+  }
+
+  /** Precompute a checkpoint shortly before an idle conversation's prompt cache expires. */
+  private _scheduleIdleCheckpoint(convId: string): void {
+    this._clearIdleCheckpoint(convId);
+    if (this._disposed || this.featureStore.get().coldStartCheckpoints === false) return;
+    const delay = idleCheckpointDelay(this._store.get(convId)?.contextState);
+    if (delay === undefined) return;
+    this._idleTimers.set(convId, setTimeout(() => {
+      this._idleTimers.delete(convId);
+      void this._writeIdleCheckpoint(convId).catch(error => logError("checkpoint.idle", error, { conversationId: convId }));
+    }, delay));
+  }
+
+  /**
+   * Show a checkpoint written outside a run. Only the turns are saved, from the
+   * latest stored copy, and never once a run owns the conversation.
+   */
+  private async _showCheckpointBox(convId: string, event: Extract<SharedAgentEvent, { type: "checkpoint" }>, live?: RunSession): Promise<void> {
+    if (live) {
+      // The waiting run owns the transcript; its own persistence saves the box.
+      if (this._sessions.get(convId) !== live) return;
+      live.turns = applyEvent(live.turns, event);
+      this._view?.webview.postMessage({ type: "agentEvent", convId, event });
+      return;
+    }
+    if (this._sessions.has(convId) || this._deleting.has(convId)) return;
+    const latest = this._store.get(convId);
+    if (!latest) return;
+    await this._store.update(convId, { turns: applyEvent(latest.turns, event) });
+    this._view?.webview.postMessage({ type: "agentEvent", convId, event });
+  }
+
+  private async _writeIdleCheckpoint(convId: string): Promise<void> {
+    if (this._disposed || this._sessions.has(convId) || this._deleting.has(convId)) return;
+    const conv = this._store.get(convId);
+    const state = conv?.contextState;
+    if (!conv || conv.archivedAt || conv.queue?.length || idleCheckpointDelay(state) === undefined) return;
+    // A checkpoint written after the last reply already covers this history.
+    if (state?.savedCheckpoint && state.lastPromptAt && state.savedCheckpoint.at >= state.lastPromptAt) return;
+    await this._writeCheckpointNow(convId, { reason: "idle" });
+  }
+
+  /** Stop a running conversation at its next boundary with a checkpoint, or write one now for an idle conversation. */
+  public async createCheckpoint(convId?: string | null): Promise<void> {
+    await this._workflowReady;
+    const id = convId ?? this._activeId;
+    if (!id || this._disposed || this._deleting.has(id) || !this._store.has(id)) return;
+    const live = this._sessions.get(id);
+    if (live) {
+      live.stopSignal.requested ??= "manual";
+      return;
+    }
+    const conv = this._store.get(id);
+    const state = conv?.contextState;
+    // Past expiry the write reads the whole history at full price; the user picks who pays for it.
+    if (conv?.steps?.length && state?.lastPromptAt && state.cacheTtlMs && isCacheCold(state.lastPromptAt, state.cacheTtlMs) && !this._checkpointWrites.has(id)) {
+      if (!this._checkpointPrompts.has(id)) this._openCheckpointPrompt(id, { prompt: { kind: "manual", tokens: state.lastPromptTokens ?? stepsTokens(conv.steps),
+        model: this._conversationModelAndMode(conv).selectedModel, account: conv.oauthAccountId ?? "" } });
+      return;
+    }
+    try {
+      await this._writeCheckpointNow(id, { reason: "manual" });
+    } catch (error) {
+      logError("checkpoint.manual", error, { conversationId: id });
+      vscode.window.showErrorMessage(`OpenCursor: The checkpoint could not be written: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private _checkpointWrites = new Map<string, Promise<CheckpointRecord | undefined>>();
+
+  /**
+   * Write a checkpoint outside the run loop and show its box. `model` and
+   * `account` (`""` = Auto) change only who writes it. `duringRun` writes for
+   * a live run that is waiting on the result, from that run's history; the
+   * run stores the record itself.
+   */
+  private _writeCheckpointNow(convId: string, options: { reason: ContinuationReason; model?: string; account?: string; duringRun?: boolean }): Promise<CheckpointRecord | undefined> {
+    if (options.duringRun) return this._runCheckpointWriter(convId, options);
+    // Repeating the action while a checkpoint is being written must not pay for a second one.
+    const pending = this._checkpointWrites.get(convId);
+    if (pending) return pending;
+    const write = this._runCheckpointWriter(convId, options).finally(() => this._checkpointWrites.delete(convId));
+    this._checkpointWrites.set(convId, write);
+    return write;
+  }
+
+  private async _runCheckpointWriter(convId: string, options: { reason: ContinuationReason; model?: string; account?: string; duringRun?: boolean }): Promise<CheckpointRecord | undefined> {
+    const live = options.duringRun ? this._sessions.get(convId) : undefined;
+    if (this._disposed || this._deleting.has(convId) || (options.duringRun ? !live : this._sessions.has(convId))) return undefined;
+    const conv = this._store.get(convId);
+    const steps = live ? live.history : conv?.steps;
+    if (!conv || !steps?.length) return undefined;
+    const { selectedModel: ownModel, mode } = this._conversationModelAndMode(conv);
+    // The cache belongs to the model and account of the last reply, whatever the composer shows now.
+    const lastTurn = [...(live ? live.turns : conv.turns)].reverse().find(turn => turn.role === "user" && !!turn.model);
+    const selectedModel = options.model ?? (lastTurn?.role === "user" ? lastTurn.model : undefined) ?? ownModel;
+    const prov = await this._resolveProviderForModel(selectedModel, { load: false });
+    if (this._localModel(selectedModel)) return undefined;
+    const features = this.featureStore.get();
+    const settings = this.settingsManager.getSettings();
+    const modelKind = prov.oauthKind ?? features.providers.find((p) => p.id === prov.providerId)?.kind;
+    const base = (live ? live.contextState : conv.contextState) ?? {};
+    // A chosen writer is used as picked: it must not be redirected to the account that held the cache.
+    const chosenWriter = options.model !== undefined || options.account !== undefined;
+    const contextState = { ...base, ...(chosenWriter ? { servingAccount: undefined } : {}) };
+    const abort = new AbortController();
+    const stop = () => abort.abort();
+    if (live?.abort.signal.aborted) stop();
+    live?.abort.signal.addEventListener("abort", stop, { once: true });
+    // A message sent meanwhile wins; the checkpoint is only an optimization.
+    const watcher = live ? undefined : setInterval(() => { if (this._sessions.has(convId) || this._deleting.has(convId)) stop(); }, 1000);
+    let boxes: Promise<void> = Promise.resolve();
+    try {
+      await withWorkspaceRoot(conv.workspaceRoot, () => runAgent({
+        workspaceRoot: findWorkspaceRoot(),
+        checkpointOnly: true,
+        checkpointReason: options.reason,
+        checkpointDir: this._checkpointDirFor(convId),
+        apiBaseUrl: prov.baseUrl, apiKey: prov.apiKey, apiKeyPool: prov.apiKeyPool, model: prov.model,
+        anthropic: prov.anthropic, oauthKind: prov.oauthKind,
+        oauthAccountId: options.account !== undefined ? options.account || undefined
+          : (!chosenWriter && prov.oauthKind && base.servingAccount?.startsWith(`${prov.oauthKind}:`) ? base.servingAccount : undefined) ?? conv.oauthAccountId,
+        mode, prompt: "", history: steps, contextState,
+        promptCacheKey: convId,
+        maxTokens: settings.maxResponseLength > 0 ? settings.maxResponseLength : undefined,
+        contextTokens: this._contextTokensFor(selectedModel, modelKind),
+        modelParams: optionsToParams(this.featureStore.optionsFor(prov.model, modelKind)),
+        systemPromptOverride: this._personaPromptFor(convId, features),
+        extraInstructions: settings.systemPrompt,
+        enableFileReading: settings.enableFileReading,
+        enableTerminalSuggestions: settings.enableTerminalSuggestions,
+        enableWorkspaceContext: settings.enableWorkspaceContext,
+        enableWebSearch: features.webSearchEnabled !== false,
+        enableWebFetch: features.webFetchEnabled !== false,
+        customSubagents: features.subagents,
+        teams: features.teams,
+        activeTeamIds: features.activeTeamIds,
+        subagentModel: features.agentChoosesSubagentModel ? "" : features.subagentModel,
+        agentChoosesSubagentModel: features.agentChoosesSubagentModel === true,
+        availableModels: this._modelsForProvider(prov.providerId, prov.oauthKind),
+        signal: abort.signal,
+        emit: (event) => {
+          if (event.type === "usage" && features.trackUsage !== false) void recordUsage(event.model ?? prov.model, event.promptTokens, event.completionTokens, event);
+          if (event.type === "checkpoint") boxes = boxes.then(() => this._showCheckpointBox(convId, event, live));
+        },
+      }));
+    } finally {
+      if (watcher) clearInterval(watcher);
+      live?.abort.signal.removeEventListener("abort", stop);
+      await boxes;
+    }
+    const record = contextState.savedCheckpoint !== base.savedCheckpoint ? contextState.savedCheckpoint : undefined;
+    // Save only the record, never the whole state: a run may have started meanwhile.
+    if (record && !live && !this._sessions.has(convId)) {
+      const latest = this._store.get(convId);
+      if (latest) await this._store.update(convId, { contextState: { ...(latest.contextState ?? {}), savedCheckpoint: record, idleCheckpoint: undefined } });
+    }
+    return record;
   }
 
   private async _resumeCheckpoint(convId?: string | null, opts?: QuotaResumeOptions): Promise<void> {
@@ -2427,7 +3091,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   private _handleMessage(
     text: string,
     attachments?: Attachment[],
-    edit?: { convId?: string | null; fromIndex?: number; model?: string; mode?: string; revertFiles?: boolean; runId?: string; resumeFromCheckpoint?: boolean },
+    edit?: { convId?: string | null; fromIndex?: number; model?: string; mode?: string; revertFiles?: boolean; runId?: string; resumeFromCheckpoint?: boolean; continuation?: ContinuationInfo },
   ) {
     const id = edit?.convId === undefined ? this._activeId : edit.convId;
     return withWorkspaceRoot(id ? this._store.getMetadata(id)?.workspaceRoot : undefined, () => this._handleMessageInWorkspace(text, attachments, edit));
@@ -2436,7 +3100,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   private async _handleMessageInWorkspace(
     text: string,
     attachments?: Attachment[],
-    edit?: { convId?: string | null; fromIndex?: number; model?: string; mode?: string; revertFiles?: boolean; runId?: string; resumeFromCheckpoint?: boolean },
+    edit?: { convId?: string | null; fromIndex?: number; model?: string; mode?: string; revertFiles?: boolean; runId?: string; resumeFromCheckpoint?: boolean; continuation?: ContinuationInfo },
   ) {
     if (!text.trim() && (!attachments || attachments.length === 0)) {
       vscode.window.showWarningMessage("OpenCursor: Message cannot be empty");
@@ -2517,7 +3181,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       this._pendingPersonaId = undefined;
     }
     const storedConversation = this._store.get(convId);
-    const isFirstMessage = (storedConversation?.steps.length ?? 0) === 0;
+    // A continuation already carries its predecessor's title.
+    const isFirstMessage = (storedConversation?.steps.length ?? 0) === 0 && !edit?.continuation;
     if (isFirstMessage) {
       const fallback = text.trim() ? titleFromText(renderMentionTokens(text)) : attachments?.length ? `${attachments.length} attachment(s)` : "New chat";
       await this._store.update(convId, { title: fallback });
@@ -2535,11 +3200,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     // renderer, so closing/moving/reopening it never loses or breaks the run.
     let seededTurns: Turn[];
     if (resumeFromCheckpoint && (storedConversation?.turns?.length ?? 0) > 0) {
-      seededTurns = reopenInterruptedWorkForResume(storedConversation!.turns);
+      seededTurns = reopenInterruptedWorkForResume(dropOpenCheckpoints(storedConversation!.turns));
     } else {
       seededTurns = [
-        ...(storedConversation?.turns ?? []),
-        { role: "user" as const, text, attachments: attachments?.length ? (attachments as any) : undefined, model: modelId, mode: submittedMode },
+        ...dropOpenCheckpoints(storedConversation?.turns ?? []),
+        { role: "user" as const, text, attachments: attachments?.length ? (attachments as any) : undefined, model: modelId, mode: submittedMode, ...(edit?.continuation ? { continuation: edit.continuation } : {}) },
       ];
     }
     let resolveDone!: () => void;
@@ -2547,6 +3212,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     const session: RunSession = {
       done, resolveDone,
       abort: new AbortController(),
+      stopSignal: {},
       subagentAborts: new Map(),
       pendingQuestions: new Map(),
       pendingApprovals: new Map(),
@@ -2555,6 +3221,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       contextState,
     };
     this._sessions.set(convId, session);
+    this._clearIdleCheckpoint(convId);
 
     const features = this.featureStore.get();
     const mode = submittedMode;
@@ -2844,6 +3511,13 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         maxTokens: settings.maxResponseLength > 0 ? settings.maxResponseLength : undefined,
         maxSteps: features.maxAgentSteps > 0 ? features.maxAgentSteps : undefined,
         autoContinue: features.autoContinue === true,
+        quotaGuardPercent: this._store.getMetadata(convId)?.quotaGuard === false ? 0 : features.quotaGuardPercent ?? 2,
+        checkpointDir: this._checkpointDirFor(convId),
+        stopSignal: session.stopSignal,
+        accountSwitchCheckpoints: features.coldStartCheckpoints !== false,
+        waitForCheckpointDecision: (info, decisionSignal) => this._waitForCheckpointDecision(convId, info, decisionSignal),
+        waitForSubagentCheckpointDecision: features.coldStartCheckpoints === false ? undefined
+          : (request, write, decisionSignal) => this._waitForSubagentCheckpointDecision(convId, session, request, write, decisionSignal),
         // Note: modelId (not prov.model — that's the gguf basename for llama.cpp).
         contextTokens: this._contextTokensFor(modelId, modelKind),
         modelParams: optionsToParams(this.featureStore.optionsFor(prov.model, modelKind)),
@@ -2948,6 +3622,13 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       } finally {
         this._sessions.delete(convId);
         session.resolveDone();
+        // A manual checkpoint requested during the last step found no boundary to stop at; write it now.
+        if (session.stopSignal.requested === "manual" && !contextState.handoff && !session.abort.signal.aborted) void this.createCheckpoint(convId);
+        if (!contextState.handoff) this._scheduleIdleCheckpoint(convId);
+        // Queue-driven runs hand off from the drain loop; direct runs (Continue, resume, edit) here.
+        else if (!edit?.runId && !session.abort.signal.aborted) {
+          void this._consumeHandoff(convId).catch(error => logError("checkpoint.handoff", error, { conversationId: convId }));
+        }
         this._sendConversations();
         // Guarantee webview leaves "Working" even if run-status was lost (IDE reopen, stuck subagent).
         this._view?.webview.postMessage({

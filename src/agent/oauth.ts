@@ -13,6 +13,7 @@ import * as http from "http";
 import { ProviderEvent, ToolSchema, WireMessage } from "./types";
 import { ChatHTTPError, refusalError } from "./provider";
 import { AnthropicUsageTracker } from "./anthropicUsage";
+import { AnthropicThinkingCollector, claudeAccountIdentity, type AnthropicThinkingReplay } from "./provider/anthropicThinking";
 import { sseData } from "./provider/sse";
 import { CLAUDE_OAUTH_CONFIG as ANTHROPIC, buildClaudeAuthorizationUrl, buildClaudeMessagesRequest, claudeOAuthHeaders, claudeSeedUuid } from "./oauth/claude";
 import { CODEX_CONFIG as CODEX, codexHeaders, createCodexRequest, parseCodexStream, CodexProtocolError } from "./oauth/codex";
@@ -105,6 +106,17 @@ class OAuthAccountError extends Error {
 class OAuthConnectionError extends Error {
   constructor(message: string) { super(message); this.name = "OAuthConnectionError"; }
 }
+/** An account failed and another could serve, but the caller asked to decide before moving. */
+export class OAuthAccountSwitchError extends Error {
+  readonly status?: number;
+  constructor(readonly accountId: string, readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "OAuthAccountSwitchError";
+    if (cause instanceof ChatHTTPError) this.status = cause.status;
+    const retryAfterMs = (cause as { retryAfterMs?: number } | undefined)?.retryAfterMs;
+    if (retryAfterMs !== undefined) Object.assign(this, { retryAfterMs });
+  }
+}
 
 /** Index of account ids persisted in globalState. */
 const INDEX_KEY = "ocursor.oauth.accountIds";
@@ -129,10 +141,16 @@ export function initOAuth(context: vscode.ExtensionContext) {
   const ids = context.globalState.get<string[]>(INDEX_KEY, []) ?? [];
   void Promise.all(ids.map(async (id) => {
     const raw = await Promise.resolve(context.secrets.get(SECRET_KEY(id))).catch(() => undefined);
+    return parseStoredAccount(id, raw);
+  })).then((loaded) => {
     if (ctx !== context || generation !== contextGeneration) return;
-    const acc = parseStoredAccount(id, raw);
-    if (acc) accounts.set(acc.id, acc);
-  })).then(() => { if (ctx === context && generation === contextGeneration) emit(); });
+    // Insert in index order (not secret-read completion order): it is the user's account priority.
+    const live = new Map(accounts);
+    accounts.clear();
+    for (const acc of loaded) if (acc) accounts.set(acc.id, live.get(acc.id) ?? acc);
+    for (const acc of live.values()) if (!accounts.has(acc.id)) accounts.set(acc.id, acc);
+    emit();
+  });
 }
 
 const SECRET_PREFIX = "ocursor.oauth.acct.";
@@ -238,16 +256,70 @@ export async function setAccountEnabled(id: string, enabled: boolean) {
   emit();
 }
 
+/** Reorder one provider's accounts; the order is the `first` strategy's priority and failover order. */
+export async function reorderAccounts(kind: OAuthKind, orderedIds: string[]) {
+  if (!isOAuthProviderKind(kind) || !Array.isArray(orderedIds)) throw new Error("Unsupported account order.");
+  const ofKind = [...accounts.values()].filter(a => a.kind === kind);
+  const requested = [...new Set(orderedIds)].map(id => accounts.get(id)).filter((a): a is OAuthAccount => a?.kind === kind);
+  // Accounts missing from the request (e.g. added meanwhile) keep their relative order at the end.
+  const sorted = [...requested, ...ofKind.filter(a => !requested.includes(a))];
+  // Other kinds keep their positions; this kind's slots are refilled in the new order.
+  let next = 0;
+  const all = [...accounts.values()].map(a => a.kind === kind ? sorted[next++] : a);
+  accounts.clear();
+  for (const acc of all) accounts.set(acc.id, acc);
+  rrCursor.delete(kind);
+  const context = ctx;
+  const write = persistence.then(async () => {
+    const stored = context?.globalState.get<string[]>(INDEX_KEY, []) ?? [];
+    const known = new Set(accounts.keys());
+    await context?.globalState.update(INDEX_KEY, [...accounts.keys(), ...stored.filter(id => !known.has(id))]);
+  });
+  persistence = write.catch(() => {});
+  emit();
+  await write;
+}
+
 /** Enabled accounts of a kind, in insertion order. */
 function enabledOfKind(kind: OAuthKind): OAuthAccount[] {
   return [...accounts.values()].filter((a) => a.kind === kind && !a.disabled);
 }
 
+function availableOfKind(kind: OAuthKind): OAuthAccount[] {
+  return enabledOfKind(kind).filter(account => (accountCooldowns.get(account.id) ?? 0) <= Date.now());
+}
+
+/** A chat stays on the account that holds its prompt cache while that account is usable. */
+function preferredFirst(pool: OAuthAccount[], preferAccountId?: string): OAuthAccount[] {
+  const preferred = preferAccountId ? pool.find(account => account.id === preferAccountId) : undefined;
+  return preferred ? [preferred, ...pool.filter(account => account !== preferred)] : pool;
+}
+
+/** The account an unpinned request would use now; only the `first` strategy is predictable. */
+export function previewAccount(kind: OAuthKind, preferAccountId?: string): string | undefined {
+  if (getBalanceStrategy(kind) !== "first") return undefined;
+  return preferredFirst(availableOfKind(kind), preferAccountId)[0]?.id;
+}
+
+/** Another usable account of this kind, in insertion order. */
+export async function nextAvailableAccount(kind: OAuthKind, options: { exclude?: string; belowPercent?: number; signal?: AbortSignal }): Promise<string | undefined> {
+  for (const account of availableOfKind(kind)) {
+    if (account.id === options.exclude) continue;
+    if (options.belowPercent === undefined) return account.id;
+    // A failed lookup must not strand the run on an exhausted account.
+    const usage = await getAccountLimits(account.id, options.signal).catch(() => undefined);
+    options.signal?.throwIfAborted();
+    if (!usage?.limits.some(limit => limit.remaining <= options.belowPercent!)) return account.id;
+  }
+  return undefined;
+}
+
 /** Rank one bounded candidate snapshot per request, honoring the strategy. */
-async function rankedAccounts(kind: OAuthKind, signal: AbortSignal): Promise<OAuthAccount[]> {
-  const pool = enabledOfKind(kind).filter(account => (accountCooldowns.get(account.id) ?? 0) <= Date.now());
+async function rankedAccounts(kind: OAuthKind, signal: AbortSignal, preferAccountId?: string): Promise<OAuthAccount[]> {
+  const pool = availableOfKind(kind);
   if (pool.length <= 1) return pool;
   const strategy = getBalanceStrategy(kind);
+  if (strategy === "first") return preferredFirst(pool, preferAccountId);
   if (strategy === "round-robin") {
     const i = (rrCursor.get(kind) ?? -1) + 1;
     rrCursor.set(kind, i);
@@ -1347,6 +1419,10 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
   sampling?: SamplingParams;
   /** Pin the request to one account of this kind: no balancing or failover. */
   accountId?: string;
+  /** Unpinned, `first` strategy only: try this account first while it is usable. */
+  preferAccountId?: string;
+  /** Unpinned: throw OAuthAccountSwitchError instead of moving to another account. */
+  noFailover?: boolean;
   signal: AbortSignal;
 }): AsyncGenerator<ProviderEvent> {
   opts.signal.throwIfAborted();
@@ -1354,10 +1430,10 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
     yield* streamPinnedAccount(kind, opts.accountId, opts);
     return;
   }
-  const candidates = await waitForAccount(rankedAccounts(kind, opts.signal), opts.signal);
+  const candidates = await waitForAccount(rankedAccounts(kind, opts.signal, opts.preferAccountId), opts.signal);
   opts.signal.throwIfAborted();
   let lastError: unknown;
-  for (const candidate of candidates) {
+  for (const [index, candidate] of candidates.entries()) {
     opts.signal.throwIfAborted();
     const live = accounts.get(candidate.id);
     if (!live || live.disabled || live.kind !== kind || (accountCooldowns.get(live.id) ?? 0) > Date.now()) continue;
@@ -1370,7 +1446,7 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
         // Switching after any response content could repeat visible output or
         // tool side effects. Usage alone can be accounted without replaying it.
         if (event.type !== "usage") progressed = true;
-        yield event.type === "usage" ? { ...event, requestId } : event;
+        yield event.type === "usage" ? { ...event, requestId, accountId: live.id } : event;
       }
       accountCooldowns.delete(live.id);
       return;
@@ -1380,6 +1456,10 @@ export async function* streamOAuthChat(kind: OAuthKind, opts: {
       if (!canFailOverAccount(error)) throw stopOAuthRetries(error);
       pauseAccount(live.id, error);
       if (progressed) throw stopOAuthRetries(error);
+      if (opts.noFailover && candidates.slice(index + 1).some(next => {
+        const other = accounts.get(next.id);
+        return !!other && !other.disabled && other.kind === kind && (accountCooldowns.get(other.id) ?? 0) <= Date.now();
+      })) throw stopOAuthRetries(new OAuthAccountSwitchError(live.id, error));
       lastError = error;
     }
   }
@@ -1411,7 +1491,7 @@ async function* streamPinnedAccount(kind: OAuthKind, id: string, opts: Parameter
   const stream = kind === "claude-code" ? streamClaudeCode(id, opts)
     : kind === "antigravity" ? streamAntigravity(id, opts) : kind === "codex" ? streamCodex(id, opts) : streamProviderAccount(id, opts);
   try {
-    for await (const event of stream) yield event.type === "usage" ? { ...event, requestId } : event;
+    for await (const event of stream) yield event.type === "usage" ? { ...event, requestId, accountId: id } : event;
     accountCooldowns.delete(id);
   } catch (error) {
     opts.signal.throwIfAborted();
@@ -1476,11 +1556,17 @@ async function* streamProviderAccount(id: string, opts: Parameters<typeof stream
 async function* streamClaudeCode(id: string, opts: Parameters<typeof buildClaudeMessagesRequest>[1] & { promptCacheKey?: string }, requireEnabled = true): AsyncGenerator<ProviderEvent> {
   // Claude Code session: stable per conversation, else per account for this window.
   const sessionId = claudeSeedUuid(`session:${id}:${opts.promptCacheKey ?? runtimeSessionId(id)}`);
-  const response = await oauthFetch(id, (account) => buildClaudeMessagesRequest(account.accessToken, { ...opts, sessionId }), opts.signal, requireEnabled);
+  const thinkingIdentity = claudeAccountIdentity(id);
+  let thinkingPrefix: string | undefined;
+  const response = await oauthFetch(id, (account) => {
+    const request = buildClaudeMessagesRequest(account.accessToken, { ...opts, sessionId, thinkingIdentity });
+    thinkingPrefix = request.thinkingPrefix;
+    return request;
+  }, opts.signal, requireEnabled);
   if (!response.ok || !response.body) {
     throw await oauthStreamError("claude-code", response);
   }
-  yield* parseAnthropicStream(response.body.getReader());
+  yield* parseAnthropicStream(response.body.getReader(), { identity: thinkingIdentity, model: opts.model }, thinkingPrefix);
 }
 
 async function* streamCodex(id: string, opts: Parameters<typeof createCodexRequest>[0], requireEnabled = true): AsyncGenerator<ProviderEvent> {
@@ -1495,15 +1581,17 @@ async function* streamCodex(id: string, opts: Parameters<typeof createCodexReque
   }
 }
 
-async function* parseAnthropicStream(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<ProviderEvent> {
+async function* parseAnthropicStream(reader: ReadableStreamDefaultReader<Uint8Array>, replay?: AnthropicThinkingReplay, thinkingPrefix?: string): AsyncGenerator<ProviderEvent> {
   let finishReason = "stop";
   let finished = false;
   const usageTracker = new AnthropicUsageTracker();
   const toolBlocks: Record<number, { id: string; name: string; args: string }> = {};
+  const signedThinking = new AnthropicThinkingCollector();
   for await (const data of sseData(reader)) {
       if (!data || data === "[DONE]") continue;
       let chunk: any;
       try { chunk = JSON.parse(data); } catch { continue; }
+      signedThinking.observe(chunk);
       // Anthropic can stream a 200 OK then an in-band `error` event (overloaded,
       // invalid model, mid-stream effort/thinking rejection). Without this the
       // frame is silently dropped and the turn ends with no text and no error.
@@ -1544,6 +1632,8 @@ async function* parseAnthropicStream(reader: ReadableStreamDefaultReader<Uint8Ar
   if (finishReason === "refusal") {
     throw refusalError("claude-code refused the request (safety classifier). Try Opus 5 or another model, or rephrase.");
   }
+  const thinking = signedThinking.finish(finishReason, replay, thinkingPrefix);
+  if (thinking) yield { type: "anthropic-thinking", thinking };
   yield { type: "done", finishReason };
 }
 

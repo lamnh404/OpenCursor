@@ -55,6 +55,10 @@ export interface StreamChatOpts {
   oauthKind?: OAuthKind;
   /** Pin OAuth requests to one connected account of `oauthKind`. */
   oauthAccountId?: string;
+  /** Unpinned requests try this account first (first-account strategy only), keeping a chat on the account that holds its cache. */
+  oauthPreferAccountId?: string;
+  /** Unpinned requests throw OAuthAccountSwitchError instead of failing over to another account. */
+  oauthNoFailover?: boolean;
   /** Stable conversation/run key for provider prompt-cache routing. */
   promptCacheKey?: string;
   signal: AbortSignal;

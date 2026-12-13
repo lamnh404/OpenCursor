@@ -611,6 +611,10 @@ export class SettingsPanel {
             await oauth.setAccountEnabled(message.id, message.enabled);
             this.featureStore.notifyChanged();
             break;
+          case "oauthReorder":
+            await oauth.reorderAccounts(message.kind, message.ids);
+            this.featureStore.notifyChanged();
+            break;
           case "oauthSetBalance":
             await oauth.setBalanceStrategy(message.strategy, message.kind);
             break;

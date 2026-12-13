@@ -86,9 +86,29 @@ body {
 	overflow-y: hidden;
 	min-width: 0;
 	scrollbar-width: none;
+	/* Positioning context for the drop indicator, which scrolls with the tabs. */
+	position: relative;
 }
 .tab-bar::-webkit-scrollbar {
 	display: none;
+}
+.tab-drop-indicator {
+	display: none;
+	position: absolute;
+	left: 0;
+	top: 4px;
+	bottom: 4px;
+	width: 2px;
+	border-radius: 1px;
+	background: #f14c4c;
+	box-shadow: 0 0 4px rgba(241, 76, 76, 0.6);
+	pointer-events: none;
+	z-index: 3;
+}
+body.tab-dragging,
+body.tab-dragging * {
+	cursor: grabbing !important;
+	user-select: none !important;
 }
 /* Pill tabs — no dividing rules, active state carries a soft accent wash. */
 .tab {
@@ -149,6 +169,18 @@ body {
 .tab .tab-close svg {
 	width: 11px;
 	height: 11px;
+}
+/* After the base/hover/active tab rules so the carried tab always wins. */
+.tab.dragging {
+	z-index: 2;
+	cursor: grabbing;
+	/* Surface tokens are translucent washes; layer them on the page colour so
+	   the carried tab hides the tabs it passes over. */
+	background: linear-gradient(var(--surface-3, var(--surface-2)), var(--surface-3, var(--surface-2))), var(--bg);
+	color: var(--fg);
+	box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+	/* Follow the pointer immediately instead of easing behind it. */
+	transition: none;
 }
 .chat-header .actions {
 	display: flex;
@@ -278,6 +310,119 @@ body {
 	min-width: 0;
 }
 /* Compact user messages align to the right of the transcript. */
+.continuation-divider {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	margin: 24px 0 8px;
+	padding: 10px 12px;
+	border-top: 2px solid var(--warn);
+	border-bottom: 1px solid var(--warn-line);
+	background: var(--warn-weak);
+	color: var(--fg-dim);
+	font-size: 0.85em;
+}
+.continuation-divider-label {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	color: var(--warn);
+	font-size: 1.1em;
+}
+.continuation-divider-label strong {
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	text-transform: uppercase;
+}
+.continuation-divider-label span {
+	color: var(--fg-dim);
+}
+.resume-divider {
+	margin: 16px 0 8px;
+}
+.resume-divider .subagent-prompt {
+	color: var(--fg);
+}
+/* Same band as the continuation divider: a checkpoint is where a continuation would start. */
+.checkpoint-box {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	margin: 12px 0 8px;
+	padding: 10px 12px;
+	border-top: 2px solid var(--warn);
+	border-bottom: 1px solid var(--warn-line);
+	background: var(--warn-weak);
+	color: var(--fg-dim);
+	font-size: 0.85em;
+}
+.checkpoint-box-label {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	color: var(--warn);
+	font-size: 1.1em;
+}
+.checkpoint-box-label strong {
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	text-transform: uppercase;
+}
+.checkpoint-box-label span {
+	color: var(--fg-dim);
+}
+.checkpoint-box-sub {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+.checkpoint-box .link-btn {
+	background: none;
+	border: none;
+	padding: 0;
+	color: var(--vscode-textLink-foreground);
+	cursor: pointer;
+	font: inherit;
+}
+.checkpoint-box .link-btn:hover {
+	text-decoration: underline;
+}
+.checkpoint-box.failed {
+	border-top-color: var(--error);
+	border-bottom-color: var(--error-line);
+	background: var(--error-weak);
+}
+.checkpoint-box.failed .checkpoint-box-label {
+	color: var(--error);
+}
+/* The earlier conversation is context only: dimmed and never pinned while scrolling. */
+.previous-transcript {
+	opacity: 0.6;
+}
+.previous-transcript:hover,
+.previous-transcript:focus-within {
+	opacity: 0.85;
+}
+.previous-transcript .chat-turn-group > .msg.user:not(.editing) {
+	position: relative;
+	top: auto;
+}
+.previous-transcript .chat-turn-group {
+	min-height: 0;
+}
+.continuation-divider .link-btn {
+	background: none;
+	border: none;
+	padding: 0;
+	color: var(--vscode-textLink-foreground);
+	cursor: pointer;
+	font: inherit;
+}
+.continuation-divider .link-btn:hover {
+	text-decoration: underline;
+}
 .msg.user {
 	position: relative;
 	align-items: flex-end;
@@ -2358,6 +2503,9 @@ button.working-head:focus-visible { outline: 1px solid var(--control-focus-borde
 	align-items: stretch;
 	gap: var(--sp-2);
 }
+.error-card.retrying.quota-wait.quota-guard {
+	border-color: var(--vscode-editorWarning-foreground, var(--line-soft));
+}
 .error-card .quota-wait-main {
 	display: flex;
 	align-items: center;
@@ -2366,6 +2514,45 @@ button.working-head:focus-visible { outline: 1px solid var(--control-focus-borde
 }
 .error-card .quota-resume-btn {
 	margin-left: auto;
+}
+.error-card.checkpoint-decision {
+	margin: var(--sp-3) 0;
+}
+.checkpoint-decision-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--sp-2);
+	margin-left: auto;
+}
+.subagent-checkpoint-box {
+	margin: var(--sp-3) 0;
+	padding: var(--sp-2) var(--sp-3);
+	border: 1px solid var(--vscode-errorForeground, #f14c4c);
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 8%, transparent);
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-2);
+}
+.subagent-checkpoint-head {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	font-weight: 600;
+	color: var(--vscode-errorForeground, #f14c4c);
+}
+.subagent-checkpoint-row {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-1);
+	padding: var(--sp-2);
+	border: 1px solid color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 40%, transparent);
+	border-radius: 4px;
+}
+.subagent-checkpoint-title {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-1);
 }
 .resume-model-select {
 	font-size: 11px;

@@ -119,6 +119,32 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); setMotionPreference("full"); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("OAuth account sign-in UI", () => {
+  it("reorders a provider's accounts with the keyboard and by dragging the handle", () => {
+    render({ accounts: [
+      { id: "a", kind: "codex", email: "a@example.test" },
+      { id: "b", kind: "codex", email: "b@example.test" },
+      { id: "c", kind: "codex", email: "c@example.test" },
+    ], errors: {}, balanceStrategy: "first" });
+    const names = () => [...container.querySelectorAll(".oauth-account-list .oauth-account-name")].map(node => node.textContent);
+    const handle = (email: string) => container.querySelector<HTMLButtonElement>(`[aria-label^="Reorder ${email}"]`)!;
+    keyDown(handle("c@example.test"), "ArrowUp");
+    expect(names()).toEqual(["a@example.test", "c@example.test", "b@example.test"]);
+    expect(posted("oauthReorder")).toEqual([{ type: "oauthReorder", kind: "codex", ids: ["a", "c", "b"] }]);
+    const rows = [...container.querySelectorAll<HTMLElement>(".oauth-account-list > [data-account-id]")];
+    rows.forEach((row, index) => { row.getBoundingClientRect = () => ({ top: index * 40, height: 40, bottom: index * 40 + 40, left: 0, right: 100, width: 100, x: 0, y: index * 40, toJSON() {} }); });
+    // jsdom lacks PointerEvent; a MouseEvent with a pointerId drives the same handlers.
+    const pointer = (target: EventTarget, type: string, clientY: number) => {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientY, button: 0 });
+      Object.defineProperty(event, "pointerId", { value: 1 });
+      act(() => { target.dispatchEvent(event); });
+    };
+    pointer(handle("b@example.test"), "pointerdown", 100);
+    pointer(window, "pointermove", 5);
+    pointer(window, "pointerup", 5);
+    expect(names()).toEqual(["b@example.test", "a@example.test", "c@example.test"]);
+    expect(posted("oauthReorder").slice(-1)[0]).toEqual({ type: "oauthReorder", kind: "codex", ids: ["b", "a", "c"] });
+  });
+
   it("groups accounts by provider and sends independent balancing settings", () => {
     render({ accounts: [
       { id: "codex-work", kind: "codex", email: "work@example.test" },

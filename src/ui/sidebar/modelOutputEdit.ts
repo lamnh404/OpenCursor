@@ -121,6 +121,7 @@ function locateSteering(turns: Turn[], steps: Step[], edit: ModelOutputEdit): nu
 function unsigned(step: AssistantStep): AssistantStep {
   const next: AssistantStep = { ...step, calls: step.calls.map(({ thoughtSignature: _signature, ...call }) => call) };
   delete next.responsesReasoning;
+  delete next.anthropicThinking;
   return next;
 }
 
@@ -132,8 +133,7 @@ function editedStep(step: AssistantStep, kind: "text" | "thinking", text: string
     return { ...step, text };
   }
   // Edited reasoning is no longer what the provider signed or encrypted:
-  //  - Anthropic: display thinking is never replayed (no signed blocks are
-  //    stored), so only the local copy changes.
+  //  - Anthropic: signed thinking blocks cannot be edited; omit them.
   //  - OpenAI Responses: encrypted reasoning items cannot be edited; omit them
   //    (calls carry no server item ids, so the request stays valid).
   //  - Google Gemini: drop thought signatures; unsigned calls are sent as text.
@@ -186,7 +186,7 @@ export function applyModelOutputEdit(turns: Turn[], steps: Step[], contextState:
   const firstEdited = Math.min(...indexes);
   for (let index = firstEdited; index < nextSteps.length; index++) {
     const step = nextSteps[index];
-    if (step.kind === "assistant" && (step.responsesReasoning || step.calls.some((call) => call.thoughtSignature))) nextSteps[index] = unsigned(step);
+    if (step.kind === "assistant" && (step.responsesReasoning || step.anthropicThinking || step.calls.some((call) => call.thoughtSignature))) nextSteps[index] = unsigned(step);
   }
   const changed = steps.map((_step, index) => index).filter((index) => nextSteps[index] !== steps[index]);
 

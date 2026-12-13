@@ -187,6 +187,7 @@ export async function activate(context: vscode.ExtensionContext) {
       return sidebarProvider.addResourcesToChat(targets);
     }),
     vscode.commands.registerCommand('ocursor.newChat', () => sidebarProvider.newChat()),
+    vscode.commands.registerCommand('ocursor.createCheckpoint', () => sidebarProvider.createCheckpoint()),
     vscode.commands.registerCommand('ocursor.reviewChanges', () => sidebarProvider.startReview()),
     vscode.commands.registerCommand('ocursor.implementTodo', (uri?: vscode.Uri, line?: number) => sidebarProvider.implementTodo(uri, line)),
     todoLensesChanged,

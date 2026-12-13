@@ -23,6 +23,42 @@ export type CompactionDecision =
 /** A user's "Resume now" on a quota wait, optionally switching model and/or OAuth account. */
 export type QuotaWake = { action: "manual"; model?: string; account?: string };
 
+/** A request to stop at the next safe boundary and checkpoint; one object is shared by a run and its subagents. */
+export interface StopSignal { requested?: "manual" | "account-switch" }
+
+/** User's answer when the failing account could not write its own checkpoint. */
+export type CheckpointDecision =
+	| { action: "retry" }
+	| { action: "checkpoint"; record?: import("./checkpoint").CheckpointRecord };
+
+/**
+ * A subagent checkpoint the user decides about: one that failed when the
+ * subagent paused, or a resume that would replay an uncached history.
+ */
+export interface SubagentCheckpointRequest {
+	agentId: string;
+	/** Task card the decision belongs to. */
+	callId?: string;
+	title: string;
+	kind: "pause-failed" | "resume-cold";
+	/** Approximate uncached read without a checkpoint. */
+	tokens: number;
+	/** Defaults offered for writing it (`account: ""` = Auto). */
+	model: string;
+	account: string;
+	/** Why the previous attempt to write it failed. */
+	error?: string;
+}
+
+/** `checkpoint` carries the record written through the supplied writer; `cancel` on a resume reports back to the parent. */
+export type SubagentCheckpointDecision =
+	| { action: "checkpoint"; record: import("./checkpoint").CheckpointRecord }
+	| { action: "skip" }
+	| { action: "cancel" };
+
+/** Writes the subagent's checkpoint with the picked model and account (`""` = Auto). */
+export type SubagentCheckpointWriter = (pick: { model?: string; account?: string }) => Promise<{ record?: import("./checkpoint").CheckpointRecord; error?: string }>;
+
 /** Every input needed to drive a single {@link runAgent} run. */
 export interface RunAgentOptions {
 	workspaceRoot?: string;
@@ -124,6 +160,39 @@ export interface RunAgentOptions {
 	 * It never rejects, so callers keep their normal abort handling.
 	 */
 	waitIfPaused?: (signal: AbortSignal, callId?: string) => Promise<void>;
+	/**
+	 * Stop every agent at a safe boundary once an OAuth quota window falls to this
+	 * remaining percentage (0/undefined = off), checkpoint, and wait for the reset.
+	 */
+	quotaGuardPercent?: number;
+	/** Internal: the guard shared by a parent run and its subagents. */
+	quotaGuard?: import("./quotaGuard").QuotaGuard;
+	/** Directory that receives checkpoint files for this conversation chain. */
+	checkpointDir?: string;
+	/** Collaborator id of a subagent run; names its checkpoint files. */
+	agentId?: string;
+	/** Only write a checkpoint from the saved history (idle precompute); no new turn. */
+	checkpointOnly?: boolean;
+	/** Why a `checkpointOnly` run writes its checkpoint; defaults to idle. */
+	checkpointReason?: import("./checkpoint").ContinuationReason;
+	/** Internal: account that last served this subagent; its requests prefer it. */
+	servingAccount?: string;
+	/** Internal: a subagent reports the account that served its request. */
+	onServingAccount?: (accountId: string) => void;
+	/** Internal: a subagent reports the size and time of its last request, which its prompt cache holds. */
+	onPromptCache?: (cache: { at: number; tokens: number; ttlMs: number }) => void;
+	/** Internal: a subagent stopped at a checkpoint boundary reports its checkpoint here; `why` replaces the quota-rule wording. */
+	onQuotaGuardPause?: (checkpoint?: import("./checkpoint").CheckpointRecord, why?: string, reason?: import("./checkpoint").ContinuationReason) => void;
+	/** Set `requested` to stop the run tree at the next boundary with a checkpoint. */
+	stopSignal?: StopSignal;
+	/** Checkpoint on the failing account before an unpinned chat moves to another one. */
+	accountSwitchCheckpoints?: boolean;
+	/** The failing account could not write the checkpoint: retry it, or supply a checkpoint written elsewhere. Absent = fail over. */
+	waitForCheckpointDecision?: (info: { tokens: number; error: string }, signal: AbortSignal) => Promise<CheckpointDecision>;
+	/** Ask about a subagent checkpoint that failed at a pause, or a cold resume without one. Absent = replay the saved history. */
+	waitForSubagentCheckpointDecision?: (request: SubagentCheckpointRequest, write: SubagentCheckpointWriter, signal: AbortSignal) => Promise<SubagentCheckpointDecision>;
+	/** Internal: account lookup for a move; tests inject it. */
+	findNextAccount?: typeof import("./oauth").nextAvailableAccount;
 	onAfterRun?: () => void;
 	/** Blocking before-shell hook: resolves with a block reason to veto the command. */
 	onBeforeShell?: (command: string, signal?: AbortSignal) => Promise<string | undefined> | void;

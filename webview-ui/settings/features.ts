@@ -321,6 +321,8 @@ export interface FeatureConfig {
   /** Per-tool hard timeout overrides in seconds (empty = built-in defaults). */
   toolTimeoutsSec: Record<string, number>;
   autoContinue: boolean;
+  quotaGuardPercent: number;
+  coldStartCheckpoints: boolean;
   completionSound: boolean;
   webSearchEnabled: boolean;
   webFetchEnabled: boolean;
@@ -424,6 +426,8 @@ export const EMPTY_FEATURES: FeatureConfig = {
   maxAgentSteps: 50,
   toolTimeoutsSec: {},
   autoContinue: false,
+  quotaGuardPercent: 2,
+  coldStartCheckpoints: true,
   completionSound: false,
   webSearchEnabled: true,
   webFetchEnabled: true,

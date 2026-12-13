@@ -42,6 +42,42 @@ export interface QueuedMessage {
   resume?: boolean;
   /** Resume directly from the last checkpoint without injecting a new user turn (429 out-of-quota path). */
   resume429?: boolean;
+  /** Marks the opening message of a continuation conversation. */
+  continuation?: import("./turns").ContinuationInfo;
+  /** The user chose to send this in place at full price; it is not offered a checkpoint again. */
+  skipCheckpointRoute?: true;
+}
+
+/**
+ * A question about a checkpoint that reads the history at full price.
+ * `tokens` is the estimated size of that read; `model` and `account`
+ * (`""` = Auto) are the defaults offered for writing it.
+ */
+export interface CheckpointPrompt {
+  kind: "cold-send" | "manual" | "forced-switch" | "switch-failed";
+  tokens: number;
+  model: string;
+  account: string;
+  error?: string;
+}
+
+/**
+ * A subagent waiting on a checkpoint decision, shown in red inside its Task
+ * card. `pause-failed`: its checkpoint could not be written when it paused.
+ * `resume-cold`: a resume would replay its whole history uncached.
+ */
+export interface SubagentCheckpointPrompt {
+  id: string;
+  agentId: string;
+  callId?: string;
+  title: string;
+  kind: "pause-failed" | "resume-cold";
+  tokens: number;
+  model: string;
+  account: string;
+  error?: string;
+  /** A checkpoint is being written for it. */
+  busy?: boolean;
 }
 
 export interface ChatWorkspaceState {

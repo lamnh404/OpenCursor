@@ -13,7 +13,7 @@ import type { ProviderEvent, WireMessage } from "./types";
 
 vi.mock("vscode", () => ({ EventEmitter: class { event = () => ({ dispose() {} }); fire() {} } }));
 vi.mock("../stores/featureStore", () => ({ MODEL_CATALOG: [] }));
-import { disconnect, initOAuth, listAccounts, setAccountEnabled, streamOAuthChat, getBalanceStrategy, setBalanceStrategy, getStatus } from "./oauth";
+import { disconnect, initOAuth, listAccounts, setAccountEnabled, streamOAuthChat, getBalanceStrategy, setBalanceStrategy, getStatus, nextAvailableAccount, OAuthAccountSwitchError, previewAccount, reorderAccounts } from "./oauth";
 import { streamChat } from "./provider";
 
 const secrets = new Map<string, string>();
@@ -79,6 +79,23 @@ describe("OAuth account failover", () => {
     await expect(setBalanceStrategy("highest-limit", "github")).rejects.toThrow("does not report account quota");
     await setBalanceStrategy("round-robin", "github");
     expect(getBalanceStrategy("github")).toBe("round-robin");
+  });
+  it("routes first-account requests by the user's saved account order", async () => {
+    const accounts = await seed("codex", { accounts: [{}, {}, {}] });
+    expect(previewAccount("codex")).toBe(accounts[0].id);
+    await reorderAccounts("codex", [accounts[2].id, accounts[0].id, accounts[1].id]);
+    expect(listAccounts().map(account => account.id)).toEqual([accounts[2].id, accounts[0].id, accounts[1].id]);
+    expect(state.get("ocursor.oauth.accountIds")).toEqual([accounts[2].id, accounts[0].id, accounts[1].id]);
+    expect(previewAccount("codex")).toBe(accounts[2].id);
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => success("codex")); vi.stubGlobal("fetch", fetch);
+    await chat("codex");
+    expect(token(fetch.mock.calls[0][1])).toBe("token-2");
+    // The order survives a reload even though secrets resolve out of order.
+    initOAuth({ globalState: { get: (key: string, fallback: unknown) => state.get(key) ?? fallback, update: async (key: string, value: unknown) => { state.set(key, value); } },
+      secrets: { get: async (key: string) => { if (key.endsWith(accounts[2].id)) await new Promise(r => setTimeout(r, 5)); return secrets.get(key); }, store: async () => {}, delete: async () => {} },
+    } as unknown as Parameters<typeof initOAuth>[0]);
+    await vi.waitFor(() => expect(listAccounts()).toHaveLength(3));
+    expect(listAccounts().map(account => account.id)).toEqual([accounts[2].id, accounts[0].id, accounts[1].id]);
   });
   it("scopes encrypted Codex history to the actual account across round-robin tool turns", async () => {
     // A shared upstream workspace must not make distinct local credentials equivalent.
@@ -330,6 +347,98 @@ describe("OAuth account failover", () => {
     // A Codex pin is ignored for Claude requests, which fall back to balancing.
     await send("codex:x"); await send("codex:x");
     expect(seen).toEqual(["token-1", "token-1", "token-0", "token-1"]);
+  });
+
+  describe("serving account", () => {
+    const record = () => {
+      const seen: string[] = [];
+      return { seen, fetch: (respond: (bearer: string) => Response) => vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => { seen.push(token(init)!); return respond(token(init)!); })) };
+    };
+    const send = async (kind: OAuthKind, extra: { preferAccountId?: string; noFailover?: boolean }) => {
+      const events: ProviderEvent[] = [];
+      for await (const event of streamOAuthChat(kind, { ...options(kind), ...extra })) events.push(event);
+      return events;
+    };
+
+    it("reports the serving account on usage events", async () => {
+      const accounts = await seed("claude-code");
+      vi.stubGlobal("fetch", vi.fn(async () => frames({ type: "message_start", message: { usage: { input_tokens: 10 } } }, { type: "content_block_delta", delta: { type: "text_delta", text: "Done" } }, { type: "message_stop" })));
+      const usage = (await chat("claude-code")).filter(event => event.type === "usage");
+      expect(usage.length).toBeGreaterThan(0);
+      expect(usage.every(event => event.accountId === accounts[0].id)).toBe(true);
+      const pinned: ProviderEvent[] = [];
+      for await (const event of streamOAuthChat("claude-code", { ...options("claude-code"), accountId: accounts[1].id })) pinned.push(event);
+      expect(pinned.filter(event => event.type === "usage").every(event => event.accountId === accounts[1].id)).toBe(true);
+    });
+
+    it("keeps a first-strategy chat on its preferred account after the first account recovers", async () => {
+      const accounts = await seed("claude-code", { accounts: [{}, {}] });
+      const { seen, fetch } = record(); fetch(() => success("claude-code"));
+      await send("claude-code", { preferAccountId: accounts[1].id });
+      expect(seen).toEqual(["token-1"]);
+      expect(previewAccount("claude-code", accounts[1].id)).toBe(accounts[1].id);
+      expect(previewAccount("claude-code")).toBe(accounts[0].id);
+    });
+
+    it("passes the preference through streamChat", async () => {
+      const accounts = await seed("claude-code", { accounts: [{}, {}] });
+      const { seen, fetch } = record(); fetch(() => success("claude-code"));
+      for await (const _event of streamChat({ apiBaseUrl: "", apiKey: "", oauthKind: "claude-code", oauthPreferAccountId: accounts[1].id, maxRetries: 1, ...options("claude-code") })) { /* consume */ }
+      expect(seen).toEqual(["token-1"]);
+    });
+
+    it("ignores the preference under round-robin", async () => {
+      const accounts = await seed("codex", { strategy: "round-robin", accounts: [{}, {}, {}] });
+      const { seen, fetch } = record(); fetch(() => success("codex"));
+      expect(previewAccount("codex", accounts[2].id)).toBeUndefined();
+      for (let i = 0; i < 3; i++) await send("codex", { preferAccountId: accounts[2].id });
+      expect(seen).toEqual(["token-0", "token-1", "token-2"]);
+    });
+
+    it("still fails over when the preferred account is cooling down", async () => {
+      const accounts = await seed("claude-code", { accounts: [{}, {}] });
+      const { seen, fetch } = record(); fetch(bearer => bearer === "token-1" ? new Response("limit", { status: 429 }) : success("claude-code"));
+      await send("claude-code", { preferAccountId: accounts[1].id });
+      await send("claude-code", { preferAccountId: accounts[1].id });
+      expect(seen).toEqual(["token-1", "token-0", "token-0"]);
+    });
+
+    it("throws OAuthAccountSwitchError instead of failing over when noFailover is set", async () => {
+      const accounts = await seed("claude-code", { accounts: [{}, {}] });
+      const { seen, fetch } = record(); fetch(bearer => bearer === "token-0" ? new Response("down", { status: 500 }) : success("claude-code"));
+      const failure = await send("claude-code", { noFailover: true }).catch(error => error);
+      expect(failure).toBeInstanceOf(OAuthAccountSwitchError);
+      expect(failure).toMatchObject({ name: "OAuthAccountSwitchError", accountId: accounts[0].id, retryable: false, status: 500 });
+      expect(seen).toEqual(["token-0"]);
+    });
+
+    it("fails as today with noFailover when no other account is available", async () => {
+      await seed("claude-code", { accounts: [{}] });
+      const { seen, fetch } = record(); fetch(() => new Response("limit", { status: 429 }));
+      const failure = await send("claude-code", { noFailover: true }).catch(error => error);
+      expect(failure).not.toBeInstanceOf(OAuthAccountSwitchError);
+      expect(failure).toMatchObject({ status: 429, retryable: false });
+      expect(seen).toEqual(["token-0"]);
+    });
+
+    it("finds the next available account, skipping the excluded and cooling ones", async () => {
+      const accounts = await seed("claude-code", { accounts: [{}, {}] });
+      const { fetch } = record(); fetch(bearer => bearer === "token-0" ? new Response("limit", { status: 429 }) : success("claude-code"));
+      await chat("claude-code");
+      expect(await nextAvailableAccount("claude-code", { exclude: accounts[1].id })).toBeUndefined();
+      expect(await nextAvailableAccount("claude-code", {})).toBe(accounts[1].id);
+      expect(previewAccount("claude-code", accounts[0].id)).toBe(accounts[1].id);
+    });
+
+    it("skips an account at or below the quota floor", async () => {
+      const accounts = await seed("codex", { accounts: [{}, {}, {}] });
+      vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+        if (token(init) === "token-2") return new Response("down", { status: 500 });
+        return Response.json({ rate_limit: { primary_window: { used_percent: token(init) === "token-1" ? 99 : 10, reset_at: Math.floor(Date.now() / 1000) + 100 } } });
+      }));
+      expect(await nextAvailableAccount("codex", { exclude: accounts[0].id, belowPercent: 2 })).toBe(accounts[2].id);
+      expect(await nextAvailableAccount("codex", { belowPercent: 2 })).toBe(accounts[0].id);
+    });
   });
 
   it.each(["highest-limit", "nearest-reset"] as const)("retains %s ranking with same-kind failover", async strategy => {

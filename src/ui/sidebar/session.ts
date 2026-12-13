@@ -11,10 +11,13 @@ import type { Turn } from "../../shared/turns";
 import type { ApprovalActionType } from "../../agent/approvalPolicy";
 import type { Step } from "../../agent/types";
 import type { ContextState } from "../../agent/contextState";
-import type { CompactionDecision } from "../../agent/loopTypes";
+import type { CompactionDecision, StopSignal, SubagentCheckpointDecision, SubagentCheckpointWriter } from "../../agent/loopTypes";
+import type { SubagentCheckpointPrompt } from "../../shared/chatSession";
 
 /** "Resume now" on a quota wait; `account: ""` switches the chat back to Auto. */
 export type QuotaResumeOptions = { callId?: string; model?: string; account?: string };
+
+export type { CheckpointPrompt, SubagentCheckpointPrompt } from "../../shared/chatSession";
 
 /** An in-chat approval request awaiting the user's decision. */
 export interface PendingApproval {
@@ -38,6 +41,8 @@ export interface RunSession {
   resolveDone: () => void;
   settled?: boolean;
   abort: AbortController;
+  /** Shared with the run and its subagents; setting `requested` stops them at the next boundary with a checkpoint. */
+  stopSignal: StopSignal;
   subagentAborts: Map<string, () => void>;
   pendingQuestions: Map<string, (answers: Record<string, string[]>) => void>;
   /** In-chat approval requests keyed by requestId. */
@@ -55,6 +60,8 @@ export interface RunSession {
   /** Live model transcript and checkpoint, saved alongside the rendered turns. */
   history: Step[];
   contextState: ContextState;
+  /** Subagents waiting on a checkpoint decision, keyed by prompt id. */
+  subagentCheckpoints?: Map<string, { prompt: SubagentCheckpointPrompt; write: SubagentCheckpointWriter; resolve: (decision: SubagentCheckpointDecision) => void }>;
   /** Pending throttled persist timer. */
   persistTimer?: NodeJS.Timeout;
 }

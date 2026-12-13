@@ -61,6 +61,21 @@ describe("pause control", () => {
     expect(pauseButton()?.getAttribute("aria-label")).toBe("Resume");
   });
 
+  it("offers Create checkpoint once the conversation has messages, and not while editing", () => {
+    const create = vi.fn();
+    const button = () => container.querySelector<HTMLButtonElement>('button[aria-label="Create checkpoint"]');
+    render({ isFirst: true, onCreateCheckpoint: create });
+    expect(button()!.disabled).toBe(true);
+    render({ isFirst: false, isRunning: true, onCreateCheckpoint: create });
+    expect(button()!.disabled).toBe(false);
+    act(() => button()!.click());
+    expect(create).toHaveBeenCalledTimes(1);
+    render({ editing: true, onCreateCheckpoint: create });
+    expect(button()).toBeNull();
+    render({});
+    expect(button()).toBeNull();
+  });
+
   it("keeps Stop available while paused", () => {
     const cancel = vi.fn();
     render({ isRunning: true, pause: "paused", onTogglePause: vi.fn(), onCancel: cancel });

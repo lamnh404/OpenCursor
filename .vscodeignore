@@ -10,6 +10,7 @@
 # remain excluded even when their names or directories change.
 **
 !package.json
+!package.nls.json
 !README.md
 !CHANGELOG.md
 !LICENSE

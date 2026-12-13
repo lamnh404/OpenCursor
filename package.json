@@ -67,6 +67,10 @@
 				"title": "OpenCursor: New Chat"
 			},
 			{
+				"command": "ocursor.createCheckpoint",
+				"title": "OpenCursor: Create Checkpoint"
+			},
+			{
 				"command": "ocursor.reviewChanges",
 				"title": "OpenCursor: Review Changes"
 			},
@@ -187,7 +191,7 @@
 			"activitybar": [
 				{
 					"id": "ocursor-sidebar",
-					"title": "OpenCursor",
+					"title": "%ocursor.viewContainer.title%",
 					"icon": "media/icon.svg"
 				}
 			]

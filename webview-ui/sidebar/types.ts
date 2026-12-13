@@ -26,6 +26,8 @@ import type {
 import type { ChatWorkspaceState, ConversationGoal, GoalStatus, QueuedMessage, ReviewTarget } from "../../src/shared/chatSession";
 import type { ApprovalPolicy } from "../../src/agent/approvalPolicy";
 export type { ApprovalPolicy } from "../../src/agent/approvalPolicy";
+import type { CheckpointPrompt, SubagentCheckpointPrompt } from "../../src/shared/chatSession";
+export type { CheckpointPrompt, SubagentCheckpointPrompt };
 export type {
   Mode,
   AgentEvent,
@@ -123,13 +125,19 @@ export type OAuthAccountChoice = { id: string; kind: string; label: string; disa
 export function oauthKindOfModel(modelId: string): string | undefined {
   return /^__oauth__:([^:]+)::/.exec(modelId)?.[1];
 }
+/** An earlier conversation in a continuation chain, shown read-only. */
+export interface PreviousConversation { id: string; title: string; turns: Turn[] }
 export type InMessage =
-  | { type: "initialState"; mode: Mode; selectedModel: string; oauthAccountId?: string; oauthAccounts?: OAuthAccountChoice[]; activeId?: string; turns: Turn[]; personas: PersonaInfo[]; activePersonaId: string; hasProviders: boolean; teams?: TeamInfo[]; activeTeamIds?: string[]; refineModel?: string; runningConvIds?: string[]; pausedConvIds?: [string, "pending" | "paused"][]; uiPrefs?: UiPrefs; usedTokens?: number; workspaceState?: ChatWorkspaceState; workspaceRoot?: string; approvalPolicy?: ApprovalPolicy; allowModelOutputEdits?: boolean }
+  | { type: "initialState"; mode: Mode; selectedModel: string; oauthAccountId?: string; oauthAccounts?: OAuthAccountChoice[]; activeId?: string; turns: Turn[]; previous?: PreviousConversation[]; personas: PersonaInfo[]; activePersonaId: string; hasProviders: boolean; teams?: TeamInfo[]; activeTeamIds?: string[]; refineModel?: string; runningConvIds?: string[]; pausedConvIds?: [string, "pending" | "paused"][]; uiPrefs?: UiPrefs; usedTokens?: number; workspaceState?: ChatWorkspaceState; workspaceRoot?: string; approvalPolicy?: ApprovalPolicy; allowModelOutputEdits?: boolean }
   | { type: "workflowState"; queues: Record<string, QueuedMessage[]>; steeringQueues?: Record<string, QueuedMessage[]>; goals: Record<string, ConversationGoal> }
   | { type: "queueSteeringResult"; convId: string; requestId: string; accepted: boolean }
   | { type: "requestAccepted"; requestId: string; convId: string; created: boolean }
+  | { type: "conversationRedirected"; from: string; to: string; fromTurns?: Turn[] }
+  | { type: "resendEstimate"; requestId: string; tokens: number; cacheWarm: boolean; changes: number; missing?: boolean }
   | { type: "steeringAccepted"; convId: string }
   | { type: "queueDraft"; convId: string; draft: { text: string; attachments: Attachment[] } }
+  | { type: "checkpointPrompt"; convId: string; prompt: CheckpointPrompt | null }
+  | { type: "subagentCheckpointPrompt"; convId: string; prompt?: SubagentCheckpointPrompt; id?: string }
   | { type: "conversationSearchResults"; requestId: number; list: ConversationSummary[] }
   | { type: "configState"; personas: PersonaInfo[]; activePersonaId: string; hasProviders: boolean; teams?: TeamInfo[]; activeTeamIds?: string[]; refineModel?: string; oauthAccounts?: OAuthAccountChoice[]; uiPrefs?: UiPrefs; approvalPolicy?: ApprovalPolicy }
   | { type: "promptRefined"; requestId: string; text?: string; error?: string }
@@ -138,7 +146,7 @@ export type InMessage =
   | { type: "accountSelected"; convId: string; accountId: string }
   | { type: "runPause"; convId: string; state: "off" | "pending" | "paused" }
   | { type: "conversations"; list: ConversationSummary[]; activeId?: string; runningConvIds?: string[] }
-  | { type: "loadConversation"; activeId?: string; turns: Turn[]; personaId?: string; selectedModel?: string; mode?: Mode; oauthAccountId?: string; usedTokens?: number; running?: boolean; workspaceRoot?: string; allowModelOutputEdits?: boolean }
+  | { type: "loadConversation"; activeId?: string; turns: Turn[]; previous?: PreviousConversation[]; personaId?: string; selectedModel?: string; mode?: Mode; oauthAccountId?: string; usedTokens?: number; running?: boolean; workspaceRoot?: string; allowModelOutputEdits?: boolean }
   | { type: "modelOutputEdited"; convId: string; turns: Turn[] }
   | { type: "error"; convId?: string; message: string }
   | { type: "attachmentsPicked"; attachments: Attachment[] }
@@ -182,6 +190,7 @@ export type OutMessage =
   | { type: "queueAction"; convId: string; id: string; action: "remove" | "run" | "resume429" | "steer" | "up" | "down" | "edit"; model?: string; account?: string }
   | { type: "steerMessage"; convId: string; text: string }
   | { type: "forkConversation"; id: string }
+  | { type: "copyConversationId"; id: string }
   | { type: "archiveConversation"; id: string; archived: boolean }
   | { type: "pinConversation"; id: string; pinned: boolean }
   | { type: "searchConversations"; query: string; archived: boolean; requestId: number }
@@ -194,6 +203,8 @@ export type OutMessage =
   | { type: "resumeCheckpoint"; convId?: string; callId?: string; model?: string; account?: string }
   | { type: "resolveCompaction"; convId?: string; callId?: string; action: "retry" | "trim"; model?: string; thinkingLevel?: string }
   | { type: "revertToMessage"; index: number; revertFiles?: boolean }
+  | { type: "estimateResend"; requestId: string; convId: string; index: number; text: string }
+  | { type: "editPrevious"; fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; mode?: Mode; revertFiles?: boolean; restore?: boolean }
   | { type: "browseAttachments" }
   | { type: "openSettings"; section?: string }
   | { type: "setApprovalPreset"; preset: "ask" | "review" | "allow" }
@@ -223,6 +234,10 @@ export type OutMessage =
   | { type: "searchFiles"; query: string; requestId: number }
   | { type: "searchMentions"; kind: MentionCategory; query: string; requestId: number }
   | { type: "openFile"; path: string; startLine?: number; endLine?: number }
+  | { type: "openCheckpoint"; path: string }
+  | { type: "createCheckpoint"; convId?: string }
+  | { type: "checkpointDecision"; convId: string; choice: "checkpoint" | "send" | "retry" | "cancel"; model?: string; account?: string }
+  | { type: "subagentCheckpointDecision"; convId: string; id: string; choice: "checkpoint" | "skip" | "cancel"; model?: string; account?: string }
   | { type: "openMention"; kind: MentionKind; path: string }
   | { type: "acceptChange"; path: string }
   | { type: "rejectChange"; path: string }

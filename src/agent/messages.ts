@@ -182,8 +182,11 @@ function shrinkGroup(group: Step[], budget: number): Step[] | undefined {
       return { ...s, text: clipToBudget(text, cap), attachments, ...(context ? { context } : {}) };
     }
     if (s.kind === "assistant") {
+      const clipped = s.text.length > cap || s.calls.some((call) => call.arguments.length > cap);
       return {
         ...s,
+        // Signed thinking is bound to the exact turn; a clipped copy cannot carry it.
+        anthropicThinking: clipped ? undefined : s.anthropicThinking,
         text: clipToBudget(s.text, cap),
         calls: s.calls.map((call) => ({
           ...call,
@@ -432,6 +435,7 @@ export function buildMessages(system: string, steps: Step[], ctx?: CursorContext
       // Each provider serializer decides whether the originating identity matches.
       if (s.responsesReasoning) msg.responsesReasoning = s.responsesReasoning;
       if (s.chatReasoning) msg.chatReasoning = s.chatReasoning;
+      if (s.anthropicThinking) msg.anthropicThinking = s.anthropicThinking;
       if (s.calls && s.calls.length) {
         msg.tool_calls = s.calls.map((c) => ({
           id: c.id,

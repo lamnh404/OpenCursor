@@ -8,7 +8,7 @@
  */
 
 import { sendMessageIntent, restoreTurns, type QueuedMessage, type ConversationGoal } from "../../src/shared/chatSession";
-import { setQuestionAnswers } from "../../src/shared/turns";
+import { CHECKPOINT_REASON_LABEL, CONTINUATION_LABEL, setQuestionAnswers } from "../../src/shared/turns";
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../shared/icons";
@@ -19,6 +19,7 @@ import { vscode } from "../shared/vscode";
 import { Composer, ContextRing, contextWindowFor, KIND_SVG, applyFileIconTo, type ComposerDraft } from "./components/Composer";
 import { ToolCard, TaskActivityContext, ModelPickerContext, InlineModelPicker, InlineAccountPicker, isReadonlySubagent, TimeoutBadge, ToolTimeoutWatch, isToolCountdownActive, useLiveDisclosure } from "./components/Tool";
 import { HistoryPanel } from "./components/History";
+import { moveToSlot, useTabReorder } from "./useTabReorder";
 import { MessageActions } from "./components/MessageActions";
 import { WorkingSection } from "./components/WorkingSection";
 import { splitWork, hasLiveWork } from "./workPresentation";
@@ -28,7 +29,7 @@ import { StaggerReveal, TextSwap } from "../shared/TextTransitions";
 import { AnimatedDisclosure } from "../shared/AnimatedDisclosure";
 import { setMotionPreference, type MotionPreference } from "../shared/motionPreference";
 import { WorkflowDialog, GoalBanner, VerificationCard } from "./components/Workflow";
-import type { AgentEvent, ApprovalMode, ApprovalPolicy, ApprovalRequestInfo, AssistantBlock, AssistantTurn, Attachment, ConversationSummary, ErrorBlock, HistoryPanelSide, InMessage, MentionItem, Mode, ModelDef, ModelOption, OAuthAccountChoice, OutMessage, PendingChangeInfo, PersonaInfo, TeamInfo, ThinkingBlock, ToolBlock, Turn, UserTurn } from "./types";
+import type { AgentEvent, ApprovalMode, ApprovalPolicy, ApprovalRequestInfo, AssistantBlock, AssistantTurn, Attachment, CheckpointPrompt, SubagentCheckpointPrompt, ConversationSummary, ErrorBlock, HistoryPanelSide, InMessage, MentionItem, Mode, ModelDef, ModelOption, OAuthAccountChoice, OutMessage, PendingChangeInfo, PersonaInfo, TeamInfo, PreviousConversation, ThinkingBlock, ToolBlock, Turn, UserTurn } from "./types";
 import { applyEvent, applyToBlocks, closeTrailingThinking, forceSettleOpenWork, parsePartialArgs, renderMentionTokens } from "./types";
 
 function post(msg: OutMessage) {
@@ -372,12 +373,113 @@ function SteeringNote({ text, action }: { text: string; action?: React.ReactNode
   </div>;
 }
 
+/** Yellow band where a resumed subagent picked up again; everything above it is its earlier work. */
+function ResumeDivider({ block }: { block: AssistantBlock & { kind: "resume" } }) {
+  const [open, setOpen] = React.useState(false);
+  const when = block.at ? new Date(block.at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+  return (
+    <div className="continuation-divider resume-divider" role="separator" aria-label="Subagent resumed">
+      <div className="continuation-divider-label">
+        <Icon name="play" size={11} />
+        <strong>Resumed</strong>
+        <span>{[when, block.checkpoint ? "from checkpoint" : ""].filter(Boolean).join(" · ")}</span>
+      </div>
+      {block.prompt && (
+        <div className={"subagent-prompt" + (open ? " open" : " clamp")} onClick={() => setOpen(o => !o)} role="button" title={open ? "Click to collapse" : "Click to expand"}>
+          <Markdown text={block.prompt} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A continuation checkpoint for this conversation: being written, written, or failed. */
+function CheckpointBox({ block }: { block: AssistantBlock & { kind: "checkpoint" } }) {
+  const label = block.status === "running" ? "Creating checkpoint…" : block.status === "done" ? "Checkpoint created" : "Checkpoint failed";
+  return (
+    <div className={`checkpoint-box${block.status === "failed" ? " failed" : ""}`} role="status">
+      <div className="checkpoint-box-label">
+        <Icon name={block.status === "failed" ? "shieldWarning" : "history"} size={14} />
+        <strong>{label}</strong>
+        <span>{CHECKPOINT_REASON_LABEL[block.reason]}</span>
+      </div>
+      {block.status === "done" && (
+        <div className="checkpoint-box-sub">
+          {block.at !== undefined && <span>{new Date(block.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
+          {block.path && <button type="button" className="link-btn" title={block.path} onClick={() => post({ type: "openCheckpoint", path: block.path! })}>Open checkpoint</button>}
+        </div>
+      )}
+      {block.status === "failed" && block.error && <div className="checkpoint-box-sub">{block.error}</div>}
+    </div>
+  );
+}
+
+/** Marks where a continued conversation starts; everything above it is the earlier conversation. */
+function ContinuationDivider({ continuation }: { continuation: NonNullable<UserTurn["continuation"]> }) {
+  return (
+    <div className="continuation-divider" role="separator" aria-label="New conversation starts here">
+      <div className="continuation-divider-label">
+        <Icon name="history" size={14} />
+        <strong>New conversation</strong>
+        <span>{CONTINUATION_LABEL[continuation.reason]}</span>
+      </div>
+      <div className="continuation-divider-sub">
+        Messages above are from{" "}
+        <button type="button" className="link-btn" onClick={() => post({ type: "selectConversation", id: continuation.from })}>{continuation.title || "the previous conversation"}</button>
+        {" "}and are not sent to the model. This conversation starts from the checkpoint below.
+      </div>
+    </div>
+  );
+}
+
+/** Message actions inside an earlier conversation of the chain, addressed by that conversation's id. */
+interface PreviousActions {
+  isRunning: boolean;
+  editing?: { convId: string; index: number };
+  onEdit: (convId: string, index: number) => void;
+  onResend: (convId: string, index: number, turn: UserTurn) => void;
+  onRevert: (convId: string, index: number, turn: UserTurn) => void;
+  onRetry: (convId: string, index: number) => void;
+  renderEditor: (convId: string, index: number, turn: UserTurn) => React.ReactNode;
+  onPreviewImage: (images: Attachment[], id: string) => void;
+  onReply: (text: string) => void;
+}
+
+/** Earlier conversations in a continuation chain; editing one of their messages resumes from that point. */
+function PreviousTranscript({ previous, actions }: { previous: PreviousConversation[]; actions: PreviousActions }) {
+  return (
+    <div className="previous-transcript" aria-label="Earlier conversation">
+      {previous.map((conv) => groupTurns(conv.turns).map((group, gi) => (
+        <div className="chat-turn-group previous-turn-group" key={`${conv.id}-${gi}`}>
+          {group.map(({ turn, index }) => turn.role === "user" ? (
+            actions.editing?.convId === conv.id && actions.editing.index === index ? (
+              <div className="msg user editing" key={index}>{actions.renderEditor(conv.id, index, turn)}</div>
+            ) : (
+              <UserMessage key={index} turn={turn} index={index} isRunning={actions.isRunning}
+                onEdit={() => actions.onEdit(conv.id, index)}
+                onResend={() => actions.onResend(conv.id, index, turn)}
+                onRevert={() => actions.onRevert(conv.id, index, turn)}
+                onPreviewImage={actions.onPreviewImage} />
+            )
+          ) : (
+            <AssistantMessage key={index} turn={turn} index={index} isRunning={actions.isRunning} running={false}
+              approvals={NO_CALL_APPROVALS} taskApprovals={NO_TASK_APPROVALS}
+              onRetry={group[0].turn.role === "user" ? () => actions.onRetry(conv.id, index) : undefined} onReply={actions.onReply} />
+          ))}
+        </div>
+      )))}
+    </div>
+  );
+}
+
 const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, onEdit, onResend, onRevert, onPreviewImage }: {
   turn: UserTurn; index: number; isRunning: boolean;
   onEdit: (index: number, turn: UserTurn) => void; onResend: (index: number, turn: UserTurn) => void;
   onRevert: (index: number, turn: UserTurn) => void; onPreviewImage: (images: Attachment[], id: string) => void;
 }) {
   return (
+    <>
+    {turn.continuation && <ContinuationDivider continuation={turn.continuation} />}
     <div className="msg user message-shell" data-turn-index={index}>
       <ClampedBubble
         measureKey={turn}
@@ -420,6 +522,7 @@ const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, on
         onRetry={() => onResend(index, turn)}
         onRevert={() => onRevert(index, turn)} />
     </div>
+    </>
   );
 });
 
@@ -771,14 +874,18 @@ function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?
     if (resumeAt !== undefined) {
       const remainingMs = Math.max(0, resumeAt - now);
       const resetClock = new Date(resumeAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+      const guard = block.retrying.guard;
+      const counter = guard ? "" : ` · (${block.retrying.attempt}/${block.retrying.max})`;
       return (
-        <div className="error-card retrying quota-wait">
+        <div className={"error-card retrying quota-wait" + (guard ? " quota-guard" : "")}>
           <div className="quota-wait-main">
             <Icon name="clock" size={12} className="error-spark" />
             <span>
               {resuming || remainingMs <= 0
-                ? `Resuming session… (${block.retrying.attempt}/${block.retrying.max})`
-                : `Quota limit reached — auto-resuming in ${formatQuotaCountdown(remainingMs)} (at ${resetClock}) · (${block.retrying.attempt}/${block.retrying.max})`}
+                ? guard ? "Continuing in a new conversation from the checkpoint…" : `Resuming session… (${block.retrying.attempt}/${block.retrying.max})`
+                : guard
+                  ? `Stopped by the ${guard.threshold}% quota rule (${guard.label}: ${Math.round(guard.percent * 10) / 10}% left) — continuing from checkpoint in ${formatQuotaCountdown(remainingMs)} (at ${resetClock})`
+                  : `Quota limit reached — auto-resuming in ${formatQuotaCountdown(remainingMs)} (at ${resetClock})${counter}`}
             </span>
             <InlineModelPicker selected={chosenModel || effectiveModel || ""} onSelect={setChosenModel} />
             <InlineAccountPicker model={chosenModel || effectiveModel || ""} selected={chosenAccount} onSelect={setChosenAccount} />
@@ -960,10 +1067,12 @@ const AssistantContent = React.memo(function AssistantContent({ turn, turnIndex,
         render={(action) => <ThinkingCard block={block} action={action} />} />;
       if (block.kind === "error") return <div className="block-group" key={index}><ErrorCard block={block} /></div>;
       if (block.kind === "compaction") return <div className="block-group" key={index}><CompactionCard block={block} /></div>;
+      if (block.kind === "checkpoint") return <div className="block-group" key={index}><CheckpointBox block={block} /></div>;
       if (block.kind === "max-steps") return <div className="block-group" key={index}><MaxStepsCard block={block} running={running} /></div>;
       if (block.kind === "verification") return <VerificationCard key={index} summary={block.summary} />;
       if (block.kind === "steering") return <EditableOutput key={index} turn={turn} turnIndex={turnIndex} blockIndex={sourceIndex(turn, block)} kind="steering"
         render={(action) => <SteeringNote text={block.text} action={action} />} />;
+      if (block.kind === "resume") return <ResumeDivider key={index} block={block} />;
       return <div className="block-group" key={index}>
         <ToolCard block={block} onImplement={onImplement} onOpenSubagent={onOpenSubagent} awaitingApproval={!!taskApprovals[block.callId]?.length} />
         {approvals[block.callId] && <ApprovalCard request={approvals[block.callId]} inline />}
@@ -1024,7 +1133,8 @@ function SubagentChat({
   const subDone = block.subStatus === "finished" || block.subStatus === "cancelled" || block.subStatus === "error";
   const running = !subDone && (block.status === "running" || !!block.subStatus || (block.subBlocks?.length ?? 0) > 0);
   const sub = block.subBlocks ?? [];
-  const taskPrompt = String(block.input?.prompt || "").trim();
+  // A resumed subagent opens with its original task; the resume message sits on the divider.
+  const taskPrompt = String(block.firstPrompt ?? block.input?.prompt ?? "").trim();
   const subType = String(block.input?.subagent_type || "").trim();
   const subName = subType && subType !== "generalPurpose" ? subType : "";
   const [promptOpen, setPromptOpen] = React.useState(false);
@@ -1078,12 +1188,16 @@ function SubagentChat({
                 <div className="block-group" key={bi}><ErrorCard block={b} callId={block.callId} defaultModel={subModelId} /></div>
               ) : b.kind === "compaction" ? (
                 <div className="block-group" key={bi}><CompactionCard block={b} callId={block.callId} /></div>
+              ) : b.kind === "checkpoint" ? (
+                <div className="block-group" key={bi}><CheckpointBox block={b} /></div>
               ) : b.kind === "max-steps" ? (
                 <div className="block-group" key={bi}><MaxStepsCard block={b} running={false} /></div>
               ) : b.kind === "verification" ? (
                 <VerificationCard key={bi} summary={b.summary} />
               ) : b.kind === "steering" ? (
                 <SteeringNote key={bi} text={b.text} />
+              ) : b.kind === "resume" ? (
+                <ResumeDivider key={bi} block={b} />
               ) : (
                 <div className="block-group" key={bi}><ToolCard block={b} /></div>
               )
@@ -1146,9 +1260,12 @@ interface ChatSession {
   pause?: "pending" | "paused";
   /** Tokens used in the last request (context consumption). */
   usedTokens?: number;
+  /** Earlier conversations this one continues, shown read-only above it. */
+  previous?: PreviousConversation[];
 }
 const NO_APPROVALS: ApprovalRequestInfo[] = [];
 const NO_TASK_APPROVALS: Record<string, ApprovalRequestInfo[]> = {};
+const NO_CALL_APPROVALS: Record<string, ApprovalRequestInfo> = {};
 const ACTION_LABEL: Record<ApprovalRequestInfo["actionType"], string> = {
   shell: "Terminal command",
   edits: "File edit",
@@ -1161,6 +1278,100 @@ const ACTION_LABEL: Record<ApprovalRequestInfo["actionType"], string> = {
 /** In-chat approval prompt rendered on the tool/action card. Approve has a
  *  dropdown mirroring the Behavior settings for this action type (options
  *  update the global policy too). The agent stays blocked until resolved. */
+const CHECKPOINT_PROMPT_COPY: Record<CheckpointPrompt["kind"], { text: (tokens: string) => string; checkpoint?: string; send?: string; retry?: string }> = {
+  "cold-send": { text: (n) => `The prompt cache for this conversation has expired and no checkpoint exists. Sending now reads about ${n} tokens at full price.`, checkpoint: "Create checkpoint and continue", send: "Send without checkpoint" },
+  manual: { text: (n) => `The prompt cache has expired. Writing a checkpoint now reads about ${n} tokens at full price.`, checkpoint: "Create checkpoint" },
+  "forced-switch": { text: () => "This account stopped responding and could not write a checkpoint. Pick a model and account to write it; that model reads the whole history uncached. The conversation continues on its own model.", checkpoint: "Create checkpoint and continue", retry: "Retry this account" },
+  "switch-failed": { text: () => "The checkpoint could not be written.", send: "Send anyway" },
+};
+
+/** Asks who pays for a checkpoint that reads the history uncached, or whether to send without one. */
+function CheckpointDecisionCard({ convId, prompt }: { convId: string; prompt: CheckpointPrompt }) {
+  const copy = CHECKPOINT_PROMPT_COPY[prompt.kind];
+  const [model, setModel] = React.useState("");
+  // undefined = the account offered by the host; "" = Auto.
+  const [account, setAccount] = React.useState<string | undefined>(undefined);
+  const [sent, setSent] = React.useState(false);
+  // The host re-posts the card when a choice did not go through.
+  React.useEffect(() => setSent(false), [prompt]);
+  const decide = (choice: "checkpoint" | "send" | "retry" | "cancel") => {
+    setSent(true);
+    post({ type: "checkpointDecision", convId, choice,
+      ...(choice === "checkpoint" && model ? { model } : {}),
+      ...(choice === "checkpoint" && account !== undefined ? { account } : {}) });
+  };
+  return (
+    <div className="error-card retrying quota-wait checkpoint-decision" role="group" aria-label="Checkpoint decision">
+      <div className="quota-wait-main">
+        <Icon name="clock" size={12} className="error-spark" />
+        <span>{copy.text(prompt.tokens.toLocaleString("en-US"))}</span>
+      </div>
+      {prompt.error && <span className="error-detail">{prompt.error}</span>}
+      <div className="quota-wait-main">
+        {copy.checkpoint && <InlineModelPicker selected={model || prompt.model} onSelect={setModel} />}
+        {copy.checkpoint && <InlineAccountPicker model={model || prompt.model} selected={account ?? (model ? undefined : prompt.account)} onSelect={setAccount} />}
+        <span className="checkpoint-decision-actions">
+          {copy.checkpoint && <button type="button" className="ap-btn allow" disabled={sent} onClick={() => decide("checkpoint")}>{copy.checkpoint}</button>}
+          {copy.send && <button type="button" className="ap-btn" disabled={sent} onClick={() => decide("send")}>{copy.send}</button>}
+          {copy.retry && <button type="button" className="ap-btn" disabled={sent} onClick={() => decide("retry")}>{copy.retry}</button>}
+          <button type="button" className="ap-btn" disabled={sent} onClick={() => decide("cancel")}>Cancel</button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+const SUBAGENT_CHECKPOINT_COPY: Record<SubagentCheckpointPrompt["kind"], { text: (tokens: string) => string; skip: string; cancel: string }> = {
+  "pause-failed": { text: (n) => `Paused, but its checkpoint could not be written. Without one, resuming it later replays about ${n} tokens uncached.`, skip: "Skip checkpoint", cancel: "Cancel" },
+  "resume-cold": { text: (n) => `Resuming with no checkpoint. Its cache has expired, so continuing replays about ${n} tokens uncached.`, skip: "Skip checkpoint and continue", cancel: "Cancel resume" },
+};
+
+/** One subagent waiting on a checkpoint decision. */
+function SubagentCheckpointRow({ convId, prompt }: { convId: string; prompt: SubagentCheckpointPrompt }) {
+  const copy = SUBAGENT_CHECKPOINT_COPY[prompt.kind];
+  const [model, setModel] = React.useState("");
+  const [account, setAccount] = React.useState<string | undefined>(undefined);
+  const [sent, setSent] = React.useState(false);
+  React.useEffect(() => setSent(false), [prompt]);
+  const decide = (choice: "checkpoint" | "skip" | "cancel") => {
+    setSent(true);
+    post({ type: "subagentCheckpointDecision", convId, id: prompt.id, choice,
+      ...(choice === "checkpoint" && model ? { model } : {}),
+      ...(choice === "checkpoint" && account !== undefined ? { account } : {}) });
+  };
+  const locked = sent || prompt.busy;
+  return (
+    <div className="subagent-checkpoint-row" role="group" aria-label={`Checkpoint decision for ${prompt.title}`}>
+      <div className="subagent-checkpoint-title"><Icon name="tools" size={12} /><strong>{prompt.title}</strong></div>
+      <span>{copy.text(prompt.tokens.toLocaleString("en-US"))}</span>
+      {prompt.error && <span className="error-detail">{prompt.error}</span>}
+      {prompt.busy && <span className="error-detail">Writing checkpoint…</span>}
+      <div className="quota-wait-main">
+        <InlineModelPicker selected={model || prompt.model} onSelect={setModel} />
+        <InlineAccountPicker model={model || prompt.model} selected={account ?? (model ? undefined : prompt.account)} onSelect={setAccount} />
+        <span className="checkpoint-decision-actions">
+          <button type="button" className="ap-btn allow" disabled={locked} onClick={() => decide("checkpoint")}>Create checkpoint</button>
+          <button type="button" className="ap-btn" disabled={locked} onClick={() => decide("skip")}>{copy.skip}</button>
+          <button type="button" className="ap-btn" disabled={locked} onClick={() => decide("cancel")}>{copy.cancel}</button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** Red box at the end of the chat, holding every subagent that waits on a checkpoint decision; scrolled into view when one arrives. */
+function SubagentCheckpointBox({ convId, prompts }: { convId: string; prompts: SubagentCheckpointPrompt[] }) {
+  const ref = React.useRef<HTMLDivElement>(null);
+  const newest = prompts[prompts.length - 1]?.id;
+  React.useEffect(() => { ref.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" }); }, [newest]);
+  return (
+    <div ref={ref} className="subagent-checkpoint-box" role="alert" aria-label="Subagents waiting on a checkpoint decision">
+      <div className="subagent-checkpoint-head"><Icon name="clock" size={12} />{prompts.length === 1 ? "A subagent needs a checkpoint decision" : `${prompts.length} subagents need a checkpoint decision`}</div>
+      {prompts.map(p => <SubagentCheckpointRow key={p.id} convId={convId} prompt={p} />)}
+    </div>
+  );
+}
+
 function ApprovalCard({ request, inline }: { request: ApprovalRequestInfo; inline?: boolean }) {
   const [menu, setMenu] = React.useState(false);
   const menuRef = React.useRef<HTMLDivElement>(null);
@@ -1327,6 +1538,26 @@ export function App() {
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [moreOpen]);
+  const [tabMenu, setTabMenu] = React.useState<{ id: string; x: number; y: number } | null>(null);
+  const tabMenuRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (!tabMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (!tabMenuRef.current?.contains(e.target as Node)) setTabMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setTabMenu(null); };
+    const close = () => setTabMenu(null);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
+    };
+  }, [tabMenu]);
   const [personas, setPersonas] = React.useState<PersonaInfo[]>([]);
   const [personaId, setPersonaId] = React.useState("default");
   const [hasProviders, setHasProviders] = React.useState(true);
@@ -1352,6 +1583,8 @@ export function App() {
   const [pendingChanges, setPendingChanges] = React.useState<PendingChangeInfo[]>([]);
   // Pending in-chat approval requests, keyed by conversation id.
   const [approvals, setApprovals] = React.useState<Record<string, ApprovalRequestInfo[]>>({});
+  const [checkpointPrompts, setCheckpointPrompts] = React.useState<Record<string, CheckpointPrompt>>({});
+  const [subagentCheckpoints, setSubagentCheckpoints] = React.useState<Record<string, SubagentCheckpointPrompt[]>>({});
   const [reviewOpen, setReviewOpen] = React.useState(false);
   const reviewDetailsId = React.useId();
   const changeTotals = pendingChanges.reduce((total, change) => ({
@@ -1365,6 +1598,12 @@ export function App() {
   // Pending edit awaiting the revert-confirm dialog. `restore` = return the
   // message to the bottom composer instead of resending it.
   const [revertPrompt, setRevertPrompt] = React.useState<{ index: number; text: string; attachments: Attachment[]; restore?: boolean } | null>(null);
+  // Editing/resending a message from an earlier conversation of the chain.
+  const [previousEditing, setPreviousEditing] = React.useState<{ convId: string; index: number } | null>(null);
+  const [previousPrompt, setPreviousPrompt] = React.useState<{
+    convId: string; index: number; text: string; attachments: Attachment[]; restore?: boolean;
+    requestId: string; estimate?: { tokens: number; cacheWarm: boolean; changes: number; missing?: boolean };
+  } | null>(null);
   // Message restored into the bottom composer (as if not yet sent).
   const [draft, setDraft] = React.useState<{ text: string; attachments?: Attachment[] } | null>(null);
   // callId of the subagent currently opened as its own tab (null = parent chat).
@@ -1397,9 +1636,17 @@ export function App() {
 
   // Scroll the active tab into view when it changes (new/opened from history).
   const tabBarRef = React.useRef<HTMLDivElement>(null);
+  const tabDropIndicatorRef = React.useRef<HTMLDivElement>(null);
+  const tabReorder = useTabReorder({
+    barRef: tabBarRef,
+    indicatorRef: tabDropIndicatorRef,
+    onDrop: (id, slot) => setOpenTabs((tabs) => moveToSlot(tabs, tabs.indexOf(id), slot)),
+  });
+  // Keyed on the set of tabs, not their order, so a drag-reorder keeps the scroll position.
+  const openTabSetKey = [...openTabs].sort().join("\u0000");
   React.useEffect(() => {
     tabBarRef.current?.querySelector(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [activeId, openTabs]);
+  }, [activeId, openTabSetKey]);
 
   // Brand-new (id-less) chats use the "" key until the backend assigns an id.
   const sessionFor = (id: string | undefined): ChatSession => {
@@ -1410,6 +1657,7 @@ export function App() {
   };
   const active = sessionFor(activeId);
   const turns = active.turns;
+  const previous = active.previous;
   const isRunning = active.running;
   const status = active.status;
   const pause = isRunning ? active.pause : undefined;
@@ -1698,7 +1946,8 @@ export function App() {
       // the pin agree. Only a manual scroll-up turns follow off.
       setStick(true);
       userScrolledRef.current = false;
-      const last = el.querySelector<HTMLElement>(".chat-turn-group:last-child");
+      // Earlier-conversation groups precede the current ones and would match first.
+      const last = el.querySelector<HTMLElement>(".chat-turn-group:not(.previous-turn-group):last-child");
       if (last) {
         const top = el.scrollTop + (last.getBoundingClientRect().top - el.getBoundingClientRect().top);
         selfScrollRef.current = true;
@@ -1799,6 +2048,7 @@ export function App() {
           setOauthAccountId(oauthAccountIdRef.current);
           if (msg.oauthAccounts) setOauthAccounts(msg.oauthAccounts);
           seedSession(msg.activeId, msg.turns || [], msg.usedTokens, msg.runningConvIds?.includes(msg.activeId ?? "") ?? false);
+          if (msg.activeId) sessionFor(msg.activeId).previous = msg.previous?.length ? msg.previous : undefined;
           markRunning(msg.runningConvIds);
           for (const s of sessionsRef.current.values()) s.pause = undefined;
           for (const [id, state] of msg.pausedConvIds ?? []) sessionFor(id).pause = state;
@@ -1860,6 +2110,20 @@ export function App() {
         case "conversationSearchResults":
           setHistoryResults({ requestId: msg.requestId, list: msg.list });
           break;
+        case "resendEstimate":
+          setPreviousPrompt((p) => p && p.requestId === msg.requestId
+            ? { ...p, estimate: { tokens: msg.tokens, cacheWarm: msg.cacheWarm, changes: msg.changes, missing: msg.missing } } : p);
+          break;
+        case "conversationRedirected": {
+          // The optimistic turn added to the old chat belongs to the continuation.
+          const old = sessionFor(msg.from);
+          old.turns = msg.fromTurns ?? old.turns;
+          old.running = false;
+          old.status = { text: "" };
+          setOpenTabs((tabs) => [...new Set(tabs.map((id) => (id === msg.from ? msg.to : id)))]);
+          force();
+          break;
+        }
         case "requestAccepted":
           if (msg.created) {
             const pending = sessionsRef.current.get("");
@@ -1884,6 +2148,20 @@ export function App() {
           setDraftTick();
           break;
         }
+        case "subagentCheckpointPrompt":
+          setSubagentCheckpoints((all) => {
+            const list = (all[msg.convId] ?? []).filter(p => p.id !== (msg.prompt?.id ?? msg.id));
+            const next = msg.prompt ? [...list, msg.prompt] : list;
+            const { [msg.convId]: _old, ...rest } = all;
+            return next.length ? { ...rest, [msg.convId]: next } : rest;
+          });
+          break;
+        case "checkpointPrompt":
+          setCheckpointPrompts((all) => {
+            const { [msg.convId]: _closed, ...rest } = all;
+            return msg.prompt ? { ...rest, [msg.convId]: msg.prompt } : rest;
+          });
+          break;
         case "runPause": {
           const s = sessionFor(msg.convId);
           s.pause = msg.state === "off" ? undefined : msg.state;
@@ -1947,7 +2225,10 @@ export function App() {
         case "loadConversation": {
           setWorkspaceRoot(msg.workspaceRoot);
           if (!msg.activeId) sessionsRef.current.set("", { turns: [], running: false, status: { text: "" } });
-          else seedSession(msg.activeId, msg.turns || [], msg.usedTokens, msg.running === true);
+          else {
+            seedSession(msg.activeId, msg.turns || [], msg.usedTokens, msg.running === true);
+            sessionFor(msg.activeId).previous = msg.previous?.length ? msg.previous : undefined;
+          }
           const nextKey = msg.activeId ?? "";
           const turnModel = [...(msg.turns ?? [])].reverse().find((t): t is UserTurn => t.role === "user" && !!t.model)?.model;
           const turnMode = [...(msg.turns ?? [])].reverse().find((t): t is UserTurn => t.role === "user" && !!t.mode)?.mode as Mode | undefined;
@@ -2086,6 +2367,7 @@ export function App() {
             ev.type === "user-steering" ||
             ev.type === "retry" ||
             ev.type === "compaction" ||
+            ev.type === "checkpoint" ||
             ev.type === "error" ||
             ev.type === "run-result"
           ) {
@@ -2157,6 +2439,7 @@ export function App() {
   // elsewhere never discards what the user typed.
   const startEdit = (index: number, _turn: UserTurn) => {
     if (isRunning) return;
+    setPreviousEditing(null);
     setEditingIndex(index);
   };
 
@@ -2207,6 +2490,68 @@ export function App() {
     force();
     post({ type: "sendMessage", convId: activeIdRef.current ?? null, text, attachments: attachments.length ? attachments : undefined, fromIndex: index, model: selectedModel, mode, revertFiles });
   };
+
+  const renderEditComposer = (focusKey: string, turn: UserTurn, onSubmit: (text: string, attachments: Attachment[]) => void, onCancel: () => void) => (
+    <Composer
+      editing
+      initialText={turn.text}
+      initialAttachments={turn.attachments}
+      focusKey={focusKey}
+      mode={mode}
+      onMode={(m) => selectTabMode(m)}
+      teams={teams}
+      activeTeamIds={activeTeamIds}
+      onTeams={(ids) => {
+        setActiveTeamIds(ids);
+        post({ type: "setActiveTeams", teamIds: ids });
+      }}
+      models={models}
+      modelList={modelList}
+      selectedModel={selectedModel}
+      onSelectModel={(m) => selectTabModel(m)}
+      onSaveModelOptions={(modelId, options) => {
+        setModelList((prev) => prev.map((m) => (m.id === modelId ? { ...m, options } : m)));
+        post({ type: "saveModelOptions", modelId, options });
+      }}
+      onResetModelOptions={(modelId) => post({ type: "resetModelOptions", modelId })}
+      refineModel={refineModel}
+      onRefineModel={composerOnRefineModel}
+      isRunning={isRunning}
+      onSubmit={onSubmit}
+      onCancel={onCancel}
+      onCancelEdit={onCancel}
+      submitWithCtrlEnter={uiPrefs.submitWithCtrlEnter}
+    />
+  );
+
+  // Earlier conversations of the chain: same actions, but they leave the current
+  // conversation, so the user confirms first (edit/resend also shows the cost).
+  const askPrevious = (convId: string, index: number, text: string, attachments: Attachment[], restore?: boolean) => {
+    if (isRunning) return;
+    const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setPreviousPrompt({ convId, index, text, attachments, restore, requestId });
+    post({ type: "estimateResend", requestId, convId, index, text });
+  };
+  const commitPrevious = (revertFiles: boolean) => {
+    const p = previousPrompt;
+    if (!p || isRunning || !activeIdRef.current) return;
+    const s = sessionFor(activeIdRef.current);
+    if (s.running) return;
+    setPreviousPrompt(null);
+    setPreviousEditing(null);
+    post({ type: "editPrevious", fromConvId: activeIdRef.current, convId: p.convId, fromIndex: p.index, text: p.text,
+      attachments: p.attachments.length ? p.attachments : undefined, model: selectedModel, mode, revertFiles, restore: p.restore });
+  };
+  const onPreviousEdit = useStableCallback((convId: string, index: number) => { if (!isRunning) { setEditingIndex(null); setPreviousEditing({ convId, index }); } });
+  const onPreviousResend = useStableCallback((convId: string, index: number, turn: UserTurn) => askPrevious(convId, index, turn.text, turn.attachments ?? []));
+  const onPreviousRevert = useStableCallback((convId: string, index: number, turn: UserTurn) => askPrevious(convId, index, turn.text, turn.attachments ?? [], true));
+  const onPreviousRetry = useStableCallback((convId: string, index: number) => {
+    const conv = previous?.find((c) => c.id === convId);
+    for (let preceding = index - 1; conv && preceding >= 0; preceding--) {
+      const turn = conv.turns[preceding];
+      if (turn.role === "user") { askPrevious(convId, preceding, turn.text, turn.attachments ?? []); return; }
+    }
+  });
 
   const retryResponse = (index: number) => {
     for (let preceding = index - 1; preceding >= 0; preceding--) {
@@ -2377,6 +2722,7 @@ export function App() {
   });
   const composerOnCancel = useStableCallback(() => post({ type: "cancelRun", convId: activeId }));
   const composerOnTogglePause = useStableCallback(() => post({ type: "setPause", convId: activeId, paused: !pause }));
+  const composerOnCreateCheckpoint = useStableCallback(() => post({ type: "createCheckpoint", convId: activeId }));
 
   return (
     <ModelPickerContext.Provider value={{ models, modelList, selectedModel, oauthAccounts, oauthAccountId }}>
@@ -2397,8 +2743,11 @@ export function App() {
             return (
               <div
                 key={tabId || "new"}
-                className={"tab" + (isActive ? " active" : "")}
+                className={"tab" + (isActive ? " active" : "") + (tabReorder.draggingId === tabId ? " dragging" : "")}
+                data-tab-id={tabId}
+                onPointerDown={(e) => tabReorder.onPointerDown(e, tabId)}
                 onClick={() => {
+                  if (tabReorder.consumeClick()) return;
                   if (subTab) setSubTab(null);
                   if (tabId === "") {
                     if (activeId) post({ type: "newConversation" });
@@ -2412,6 +2761,10 @@ export function App() {
                     e.preventDefault();
                     closeTab(tabId);
                   }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setTabMenu(tabId ? { id: tabId, x: e.clientX, y: e.clientY } : null);
                 }}
               >
                 {tabId !== activeId && sessionsRef.current.get(tabId)?.running && <span className="status-spinner tab-spin" />}
@@ -2444,7 +2797,21 @@ export function App() {
               </span>
             </div>
           )}
+          <div ref={tabDropIndicatorRef} className="tab-drop-indicator" aria-hidden="true" />
         </div>
+        {tabMenu && (
+          <div
+            ref={tabMenuRef}
+            className="more-menu tab-context-menu"
+            role="menu"
+            style={{ position: "fixed", left: tabMenu.x, top: tabMenu.y, right: "auto" }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <button role="menuitem" onClick={() => { post({ type: "copyConversationId", id: tabMenu.id }); setTabMenu(null); }}>
+              <Icon name="copy" size={13} /> Copy conversation ID
+            </button>
+          </div>
+        )}
         <div className="actions">
           <button className="hicon" title="New Chat" onClick={() => post({ type: "newConversation" })}>
             <Icon name="plus" size={14} />
@@ -2519,7 +2886,7 @@ export function App() {
         onReview={(target) => post({ type: "startReview", target })}
         onSteer={(text) => { if (activeId) post({ type: "steerMessage", convId: activeId, text }); }} />}
 
-      <div className={"chat-messages" + (!subBlock && hasProviders && turns.length === 0 ? " is-empty" : "")} data-running={isRunning} ref={scrollRef} onScroll={onScroll} tabIndex={0} role="region" aria-label="Conversation">
+      <div className={"chat-messages" + (!subBlock && hasProviders && turns.length === 0 ? " is-empty" : "")} data-running={isRunning} data-following={following} ref={scrollRef} onScroll={onScroll} tabIndex={0} role="region" aria-label="Conversation">
         <TaskActivityContext.Provider value={isRunning}>
         <ModelOutputEditContext.Provider value={outputEdit}>
         {subBlock ? (
@@ -2563,44 +2930,22 @@ export function App() {
             />
           </div>
         ) : (
-          // Keep each user message and its assistant response in one scroll group.
-          groupTurns(turns).map((group, gi, all) => (
+          <>
+          {previous && <PreviousTranscript previous={previous} actions={{
+            isRunning, editing: previousEditing ?? undefined, onPreviewImage, onReply: replyToSelection,
+            onEdit: onPreviousEdit, onResend: onPreviousResend, onRevert: onPreviousRevert, onRetry: onPreviousRetry,
+            renderEditor: (convId, index, turn) => renderEditComposer(`prev-edit-${convId}-${index}`, turn,
+              (text, attachments) => askPrevious(convId, index, text, attachments), () => setPreviousEditing(null)),
+          }} />}
+          {/* Keep each user message and its assistant response in one scroll group. */}
+          {groupTurns(turns).map((group, gi, all) => (
             // Pin-to-top space only on the last group when it isn't the first one.
             <div className="chat-turn-group" key={gi} ref={gi === all.length - 1 && all.length > 1 ? lastGroupRef : undefined}>
               {group.map(({ turn, index }) =>
                 turn.role === "user" ? (
                   editingIndex === index ? (
                     <div className="msg user editing" key={index}>
-                      <Composer
-                        editing
-                        initialText={turn.text}
-                        initialAttachments={turn.attachments}
-                        focusKey={`edit-${index}`}
-                        mode={mode}
-                        onMode={(m) => selectTabMode(m)}
-                        teams={teams}
-                        activeTeamIds={activeTeamIds}
-                        onTeams={(ids) => {
-                          setActiveTeamIds(ids);
-                          post({ type: "setActiveTeams", teamIds: ids });
-                        }}
-                        models={models}
-                        modelList={modelList}
-                        selectedModel={selectedModel}
-                        onSelectModel={(m) => selectTabModel(m)}
-                        onSaveModelOptions={(modelId, options) => {
-                          setModelList((prev) => prev.map((m) => (m.id === modelId ? { ...m, options } : m)));
-                          post({ type: "saveModelOptions", modelId, options });
-                        }}
-                        onResetModelOptions={(modelId) => post({ type: "resetModelOptions", modelId })}
-                        refineModel={refineModel}
-                        onRefineModel={composerOnRefineModel}
-                        isRunning={isRunning}
-                        onSubmit={(text, attachments) => requestEditSubmit(index, text, attachments)}
-                        onCancel={() => setEditingIndex(null)}
-                        onCancelEdit={() => setEditingIndex(null)}
-                        submitWithCtrlEnter={uiPrefs.submitWithCtrlEnter}
-                      />
+                      {renderEditComposer(`edit-${index}`, turn, (text, attachments) => requestEditSubmit(index, text, attachments), () => setEditingIndex(null))}
                     </div>
                   ) : (
                     <UserMessage key={index} turn={turn} index={index} isRunning={isRunning}
@@ -2617,7 +2962,10 @@ export function App() {
               )}
 
             </div>
-          ))
+          ))}
+          {activeId && subagentCheckpoints[activeId] && <SubagentCheckpointBox convId={activeId} prompts={subagentCheckpoints[activeId]} />}
+          {activeId && checkpointPrompts[activeId] && <CheckpointDecisionCard convId={activeId} prompt={checkpointPrompts[activeId]} />}
+          </>
         )}
         </ModelOutputEditContext.Provider>
         </TaskActivityContext.Provider>
@@ -2735,6 +3083,7 @@ export function App() {
           onCancel={composerOnCancel}
           pause={pause}
           onTogglePause={composerOnTogglePause}
+          onCreateCheckpoint={composerOnCreateCheckpoint}
           submitWithCtrlEnter={uiPrefs.submitWithCtrlEnter}
           replyQuote={replyQuotes[draftKey] ?? null}
           onClearQuote={clearReplyQuote}
@@ -2744,6 +3093,44 @@ export function App() {
       </div>
 
       <ImagePreview images={imagePreview?.images ?? []} activeId={imagePreview?.activeId ?? null} onClose={() => setImagePreview(null)} />
+      {previousPrompt && (() => {
+        const e = previousPrompt.estimate;
+        const title = previous?.find((c) => c.id === previousPrompt.convId)?.title;
+        const close = () => setPreviousPrompt(null);
+        return (
+        <div className="modal-overlay" onClick={close}>
+          <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="previous-prompt-title" onClick={(ev) => ev.stopPropagation()}>
+            <div className="modal-title" id="previous-prompt-title">{previousPrompt.restore ? "Revert to an old conversation?" : "This is an old conversation"}</div>
+            <div className="modal-body">
+              <p>
+                This message is from {title ? <>“{title}”</> : "an earlier conversation"}, before the current one was continued from a checkpoint.
+                {" "}{previousPrompt.restore ? "Reverting" : "Sending"} here returns to that conversation; the newer conversation{previous && previous.findIndex((c) => c.id === previousPrompt.convId) < previous.length - 1 ? "s" : ""} below the divider will be archived (still available in History).
+              </p>
+              {!previousPrompt.restore && (
+                !e ? <p className="resend-estimate">Estimating input tokens…</p> : e.missing ? <p className="resend-estimate">Could not estimate the input size.</p> : (
+                  <p className="resend-estimate">
+                    This will send about <strong>{e.tokens.toLocaleString()}</strong> input tokens
+                    {e.cacheWarm ? " (prompt cache still warm, so most are billed as cache reads)." : ", with no prompt cache to reuse."}
+                  </p>
+                )
+              )}
+              {!!e?.changes && <p>{e.changes} file{e.changes === 1 ? " was" : "s were"} changed since that message. Revert {e.changes === 1 ? "it" : "them"} too?</p>}
+            </div>
+            <div className="modal-actions">
+              <button className="btn-ghost" onClick={close}>Cancel</button>
+              {e?.changes ? (
+                <>
+                  <button className="btn-ghost" disabled={isRunning} onClick={() => commitPrevious(false)}>{previousPrompt.restore ? "Revert, keep files" : "Send, keep files"}</button>
+                  <button className="btn-primary" disabled={isRunning} onClick={() => commitPrevious(true)}>{previousPrompt.restore ? "Revert files too" : "Send and revert files"}</button>
+                </>
+              ) : (
+                <button className="btn-primary" disabled={isRunning || (!previousPrompt.restore && !e)} onClick={() => commitPrevious(false)}>{previousPrompt.restore ? "Revert" : "Send anyway"}</button>
+              )}
+            </div>
+          </div>
+        </div>
+        );
+      })()}
       {revertPrompt && (() => {
         const since = changesSince(pendingChanges, revertPrompt.index).length;
         return (

@@ -381,6 +381,9 @@ td.is-overridden { font-style: italic; }
 .oauth-account-list > .feature-card { border: 0; border-top: 1px solid var(--line); border-radius: 0; margin: 0; }
 .oauth-account-list .fc-head { flex-wrap: wrap; gap: 8px; }
 .oauth-account-name { overflow-wrap: anywhere; }
+.oauth-drag-handle { cursor: grab; touch-action: none; color: var(--fg-dim); flex: none; }
+.oauth-account-list > .feature-card.dragging { background: var(--surface-1); outline: 1px solid var(--accent); outline-offset: -1px; }
+body.oauth-account-dragging, body.oauth-account-dragging * { cursor: grabbing !important; user-select: none; }
 .provider-back { margin-right: auto; }
 .oauth-progress { padding: 16px; margin: 0 0 16px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface-1); overflow-wrap: anywhere; }
 .oauth-progress input { min-width: 0 !important; }

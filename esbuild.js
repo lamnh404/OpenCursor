@@ -9,6 +9,7 @@
 
 const esbuild = require("esbuild");
 const { hostBuildOptions } = require("./esbuild-options.cjs");
+const { writeBuildInfo } = require("./scripts/write-build-info.cjs");
 
 const production = process.argv.includes('--production');
 const watch = process.argv.includes('--watch');
@@ -34,6 +35,7 @@ const esbuildProblemMatcherPlugin = {
 };
 
 async function main() {
+	console.log(`[build] ${writeBuildInfo()}`);
 	const ctx = await esbuild.context({
 		...hostBuildOptions,
 		entryPoints: [

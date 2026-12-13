@@ -11,7 +11,9 @@
 // host (authoritative state, runs in the background) and the webview (pure
 // renderer). Keep this DOM/React-free so it can run in the host.
 
+import type { ContinuationReason } from "../agent/checkpoint";
 import type { ToolOutcome } from "../agent/toolOutcome";
+import type { QuotaGuardNotice, Step } from "../agent/types";
 
 export type Mode = "agent" | "ask" | "plan" | "multitask" | "project" | "debug";
 
@@ -38,10 +40,12 @@ export type AgentEvent =
   | { type: "usage"; promptTokens: number; completionTokens: number; totalTokens: number; model?: string; requestId?: string; source?: "parent" | "summary" | "subagent"; cachedReadTokens?: number; cachedWriteTokens?: number; cacheReadInputTokens?: number }
   | { type: "run-result"; text: string; durationMs: number }
   | { type: "subagent-event"; callId: string; event: AgentEvent }
+  | { type: "subagent-resumed"; agentId: string; at: number; prompt?: string; checkpoint?: string; history?: Step[] }
   | { type: "mode-changed"; mode: Mode }
   | { type: "shell-notify"; message: string; tasks?: { id: string; title: string }[] }
-  | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string }
+  | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string; guard?: QuotaGuardNotice }
   | { type: "compaction"; status: "running" | "done" | "failed"; summary?: string; model?: string; thinkingLevel?: string; error?: string; paused?: boolean }
+  | { type: "checkpoint"; status: "running" | "done" | "failed" | "aborted"; reason: ContinuationReason; path?: string; at?: number; error?: string }
   | { type: "max-steps"; steps: number }
   | { type: "error"; message: string };
 
@@ -76,6 +80,9 @@ export interface ToolBlock {
   subStatus?: "running" | "finished" | "error" | "cancelled";
   /** For task blocks: the subagent's current context occupancy in tokens. */
   subUsedTokens?: number;
+  /** For a task block that resumed a collaborator: its id, and the task it was first given (shown instead of the resume message). */
+  agentId?: string;
+  firstPrompt?: string;
 }
 export interface TextBlock {
   kind: "text";
@@ -91,7 +98,7 @@ export interface ErrorBlock {
   kind: "error";
   message: string;
   /** When set, the run is retrying; shows a transient "retrying" notice (with optional quota resumeAt timestamp). */
-  retrying?: { attempt: number; max: number; resumeAt?: number };
+  retrying?: { attempt: number; max: number; resumeAt?: number; guard?: QuotaGuardNotice };
 }
 /** Context-compaction marker: earlier conversation was auto-summarized. */
 export interface CompactionBlock {
@@ -118,7 +125,25 @@ export interface MaxStepsBlock {
 export interface VerificationBlock { kind: "verification"; summary: import("../agent/verification").VerificationSnapshot }
 /** Guidance the user added while this run was working; the run continues with it. */
 export interface SteeringBlock { kind: "steering"; text: string; at: number }
-export type AssistantBlock = TextBlock | ThinkingBlock | ToolBlock | ErrorBlock | CompactionBlock | MaxStepsBlock | VerificationBlock | SteeringBlock;
+/** A continuation checkpoint being written, written, or failed. Aborted ones leave no block. */
+export interface CheckpointBlock {
+  kind: "checkpoint";
+  status: "running" | "done" | "failed";
+  reason: ContinuationReason;
+  path?: string;
+  at?: number;
+  error?: string;
+}
+/** Where a resumed subagent picked up again; earlier blocks are its past work. */
+export interface ResumeBlock {
+  kind: "resume";
+  at: number;
+  /** The message it was resumed with. */
+  prompt?: string;
+  /** The checkpoint it started from instead of its full history. */
+  checkpoint?: string;
+}
+export type AssistantBlock = TextBlock | ThinkingBlock | ToolBlock | ErrorBlock | CompactionBlock | MaxStepsBlock | VerificationBlock | SteeringBlock | CheckpointBlock | ResumeBlock;
 
 export interface UserTurn {
   role: "user";
@@ -133,7 +158,31 @@ export interface UserTurn {
   model?: string;
   /** Mode this message was sent in. */
   mode?: string;
+  /** First message of a conversation continued from another one's checkpoint. */
+  continuation?: ContinuationInfo;
 }
+
+export interface ContinuationInfo {
+  from: string;
+  title: string;
+  reason: ContinuationReason;
+}
+
+/** Divider text for a continued conversation. Lives here so the webview does not bundle the agent's file access. */
+export const CONTINUATION_LABEL: Record<ContinuationReason, string> = {
+  "quota-guard": "continued after the quota reset",
+  idle: "continued after the prompt cache expired",
+  manual: "continued from a manual checkpoint",
+  "account-switch": "continued on another account",
+};
+
+/** Short cause shown on a checkpoint box. */
+export const CHECKPOINT_REASON_LABEL: Record<ContinuationReason, string> = {
+  "quota-guard": "quota rule",
+  idle: "idle",
+  manual: "manual",
+  "account-switch": "account switch",
+};
 
 // Mentions live IN the message text as full self-describing tags:
 //   <attached type="doc" title="Dodo" content="docs_dodo" />
@@ -315,7 +364,7 @@ export function applyToBlocks(blocksIn: AssistantBlock[], ev: AgentEvent): Assis
     const note: ErrorBlock = {
       kind: "error",
       message: ev.error,
-      retrying: { attempt: ev.attempt, max: ev.max, ...(ev.resumeAt !== undefined ? { resumeAt: ev.resumeAt } : {}) },
+      retrying: { attempt: ev.attempt, max: ev.max, ...(ev.resumeAt !== undefined ? { resumeAt: ev.resumeAt } : {}), ...(ev.guard ? { guard: ev.guard } : {}) },
     };
     if (last && last.kind === "error") blocks[blocks.length - 1] = note;
     else blocks.push(note);
@@ -593,7 +642,7 @@ export function applyEvent(turns: Turn[], ev: AgentEvent): Turn[] {
     const note: ErrorBlock = {
       kind: "error",
       message: ev.error,
-      retrying: { attempt: ev.attempt, max: ev.max, ...(ev.resumeAt !== undefined ? { resumeAt: ev.resumeAt } : {}) },
+      retrying: { attempt: ev.attempt, max: ev.max, ...(ev.resumeAt !== undefined ? { resumeAt: ev.resumeAt } : {}), ...(ev.guard ? { guard: ev.guard } : {}) },
     };
     if (ev.resumeAt !== undefined) {
       turn.waitingStartedAt ??= Date.now();
@@ -624,6 +673,26 @@ export function applyEvent(turns: Turn[], ev: AgentEvent): Turn[] {
     return list;
   }
 
+  if (ev.type === "checkpoint") {
+    // A checkpoint is often written between runs: it joins the last reply
+    // without reopening that reply's timer.
+    const last = turns[turns.length - 1];
+    const turn: AssistantTurn = last?.role === "assistant" ? { ...last, blocks: [...last.blocks] } : { role: "assistant", blocks: [] };
+    const open = turn.blocks.findIndex(block => block.kind === "checkpoint" && block.status === "running");
+    if (ev.status === "aborted") {
+      if (open < 0) return turns;
+      turn.blocks.splice(open, 1);
+    } else {
+      const block: CheckpointBlock = {
+        kind: "checkpoint", status: ev.status, reason: ev.reason,
+        ...(ev.path ? { path: ev.path } : {}), ...(ev.at !== undefined ? { at: ev.at } : {}), ...(ev.error ? { error: ev.error } : {}),
+      };
+      if (open >= 0) turn.blocks[open] = block;
+      else turn.blocks.push(block);
+    }
+    return last?.role === "assistant" ? [...turns.slice(0, -1), turn] : [...turns, turn];
+  }
+
   if (ev.type === "max-steps") {
     const { list, turn } = ensureAssistant(turns);
     closeThinking(turn);
@@ -637,6 +706,16 @@ export function applyEvent(turns: Turn[], ev: AgentEvent): Turn[] {
     const child = ev.event;
     if (child.type === "run-result") return turns; // summary lands in tool result
     const b = location.block;
+    if (child.type === "subagent-resumed") {
+      const past = child.history ? stepsToSubBlocks(child.history) : { blocks: [] };
+      const divider: ResumeBlock = { kind: "resume", at: child.at, ...(child.prompt ? { prompt: child.prompt } : {}), ...(child.checkpoint ? { checkpoint: child.checkpoint } : {}) };
+      return updateTool(turns, location, {
+        ...b,
+        agentId: child.agentId,
+        ...(past.firstPrompt && !b.firstPrompt ? { firstPrompt: past.firstPrompt } : {}),
+        subBlocks: [...past.blocks, ...(b.subBlocks ?? []), divider],
+      });
+    }
     if (child.type === "usage") {
       if (child.source && child.source !== "parent") return turns;
       return b.subUsedTokens === child.totalTokens ? turns : updateTool(turns, location, { ...b, subUsedTokens: child.totalTokens });
@@ -653,6 +732,45 @@ export function applyEvent(turns: Turn[], ev: AgentEvent): Turn[] {
   }
 
   return turns;
+}
+
+/**
+ * A collaborator's saved transcript as Task-card blocks. Its first request is
+ * returned apart (the card's task); later requests were earlier resumes.
+ */
+export function stepsToSubBlocks(steps: Step[]): { firstPrompt?: string; blocks: AssistantBlock[] } {
+  const blocks: AssistantBlock[] = [];
+  const results = new Map(steps.flatMap(step => step.kind === "tool-result" ? [[step.callId, step] as const] : []));
+  let firstPrompt: string | undefined;
+  for (const step of steps) {
+    if (step.kind === "user") {
+      if (step.synthetic) continue;
+      // A history carried over from a checkpoint opens with the task wrapped in resume instructions.
+      const carried = /^(?:Your task:\n([\s\S]*?)\n\n)?You were paused and your earlier work is summarized in this checkpoint \(([^)]*)\)/.exec(step.text);
+      if (firstPrompt === undefined && !blocks.length) {
+        firstPrompt = carried ? carried[1] ?? "" : step.text;
+        if (carried) blocks.push({ kind: "resume", at: 0, checkpoint: carried[2] });
+      }
+      else if (step.steering) blocks.push({ kind: "steering", text: step.text, at: 0 });
+      else blocks.push({ kind: "resume", at: 0, prompt: step.text });
+    } else if (step.kind === "assistant") {
+      // A truthy endedAt keeps past thinking closed; 0 would read as still streaming.
+      if (step.thinking) blocks.push({ kind: "thinking", text: step.thinking, startedAt: 1, endedAt: 1 });
+      if (step.text.trim()) blocks.push({ kind: "text", text: step.text });
+      for (const call of step.calls) {
+        let input: unknown = {};
+        try { input = JSON.parse(call.arguments || "{}"); } catch { input = { arguments: call.arguments }; }
+        const result = results.get(call.id);
+        blocks.push({
+          kind: "tool", callId: call.id, name: call.name, input,
+          status: result?.status ?? "error",
+          result: result?.output ?? "(interrupted)",
+          ...(result?.outcome ? { outcome: result.outcome } : {}),
+        });
+      }
+    }
+  }
+  return { firstPrompt, blocks };
 }
 
 /** Mark every still-open tool / subagent / thinking block as cancelled or closed. */
@@ -698,10 +816,21 @@ export function forceSettleOpenWork(turns: Turn[], reason: "cancelled" | "error"
         changed = true;
         return reason === "error" ? { kind: "error" as const, message: b.message } : null;
       }
+      if (b.kind === "checkpoint" && b.status === "running") {
+        changed = true;
+        return null;
+      }
       return b;
     }).filter((b): b is AssistantBlock => b !== null);
     return settleTurn(changed ? { ...turn, blocks } : turn, endedAt);
   });
+}
+
+/** A checkpoint still marked running in saved turns was interrupted (reload, new run); it never finished. */
+export function dropOpenCheckpoints(turns: Turn[]): Turn[] {
+  const open = (block: AssistantBlock) => block.kind === "checkpoint" && block.status === "running";
+  if (!turns.some(turn => turn.role === "assistant" && turn.blocks.some(open))) return turns;
+  return turns.map(turn => turn.role === "assistant" && turn.blocks.some(open) ? { ...turn, blocks: turn.blocks.filter(block => !open(block)) } : turn);
 }
 
 /** Clean up trailing error/cancelled markers on the active assistant turn when resuming from a checkpoint. */

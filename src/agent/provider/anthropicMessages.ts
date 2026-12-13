@@ -8,17 +8,34 @@
  */
 
 import type { WireMessage, WireContentPart } from "../types";
+import { AnthropicPrefixHasher, anthropicReplayBlocks, type AnthropicThinkingReplay } from "./anthropicThinking";
 
 interface AnthropicBlock {
-  type: "text" | "tool_use" | "tool_result" | "image";
+  type: "text" | "tool_use" | "tool_result" | "image" | "thinking" | "redacted_thinking";
   text?: string;
+  thinking?: string;
+  signature?: string;
+  data?: string;
   id?: string;
   name?: string;
   input?: unknown;
   tool_use_id?: string;
   content?: string | AnthropicBlock[];
   source?: { type: "base64"; media_type: string; data: string };
-  cache_control?: { type: "ephemeral" };
+  cache_control?: { type: "ephemeral"; ttl?: "5m" | "1h" };
+}
+
+export interface ToAnthropicOptions {
+  /**
+   * Lifetime for every cache breakpoint. One value for all of them keeps the
+   * API's ordering rule (longer TTLs before shorter ones) trivially satisfied.
+   */
+  cacheTtl?: "1h";
+  /**
+   * Replay signed thinking saved from this credential, model and tool list
+   * when the conversation before it is unchanged; other thinking is omitted.
+   */
+  thinkingReplay?: AnthropicThinkingReplay;
 }
 
 interface AnthropicMessage {
@@ -35,9 +52,15 @@ function systemToBlocks(content: string | WireContentPart[]): AnthropicBlock[] {
     .map((p) => ({ type: "text", text: p.text, ...(p.cache_control ? { cache_control: p.cache_control } : {}) }));
 }
 
-export function toAnthropic(messages: WireMessage[]): { system: AnthropicBlock[]; messages: AnthropicMessage[] } {
+export function toAnthropic(messages: WireMessage[], options: ToAnthropicOptions = {}): {
+  system: AnthropicBlock[];
+  messages: AnthropicMessage[];
+  /** Fingerprint of this request, saved with any signed thinking in its response. */
+  thinkingPrefix?: string;
+} {
   const system: AnthropicBlock[] = [];
   const out: AnthropicMessage[] = [];
+  const signedSources = new Map<AnthropicMessage, Extract<WireMessage, { role: "assistant" }>>();
 
   for (const m of messages) {
     if (m.role === "system") {
@@ -63,6 +86,13 @@ export function toAnthropic(messages: WireMessage[]): { system: AnthropicBlock[]
         out.push({ role: "user", content: blocks });
       }
     } else if (m.role === "assistant") {
+      const signed = anthropicReplayBlocks(m, options.thinkingReplay);
+      if (signed) {
+        const message: AnthropicMessage = { role: "assistant", content: signed };
+        signedSources.set(message, m);
+        out.push(message);
+        continue;
+      }
       const blocks: AnthropicBlock[] = [];
       if (m.content) {
         blocks.push({ type: "text", text: m.content });
@@ -106,6 +136,21 @@ export function toAnthropic(messages: WireMessage[]): { system: AnthropicBlock[]
       }
     }
   }
+  let thinkingPrefix: string | undefined;
+  if (options.thinkingReplay) {
+    // Signed thinking is valid only after the exact prefix it was issued for.
+    // Otherwise send that turn without it, as for any other provider.
+    const prefix = new AnthropicPrefixHasher(system, options.thinkingReplay.tools);
+    for (const message of out) {
+      const source = signedSources.get(message);
+      if (source && source.anthropicThinking?.prefix !== prefix.digest()) {
+        message.content = (message.content as AnthropicBlock[]).filter((block) => block.type !== "thinking" && block.type !== "redacted_thinking");
+        if (!message.content.length) message.content = "";
+      }
+      prefix.update(message);
+    }
+    thinkingPrefix = prefix.digest();
+  }
   // Tool results grow after the original query. Cache their completed batches,
   // not just the initial supplied user/system blocks. Keep the prior batch
   // boundary too: a large new batch may exceed the provider's prefix lookback.
@@ -139,6 +184,6 @@ export function toAnthropic(messages: WireMessage[]): { system: AnthropicBlock[]
     keep.add(block);
   }
   for (const block of marked) delete block.cache_control;
-  for (const block of keep) block.cache_control = { type: "ephemeral" };
-  return { system, messages: out };
+  for (const block of keep) block.cache_control = options.cacheTtl ? { type: "ephemeral", ttl: options.cacheTtl } : { type: "ephemeral" };
+  return { system, messages: out, ...(thinkingPrefix ? { thinkingPrefix } : {}) };
 }

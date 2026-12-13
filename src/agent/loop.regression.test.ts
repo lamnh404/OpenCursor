@@ -9,12 +9,16 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { StreamChatOpts } from "./provider";
-import type { RunAgentOptions } from "./loopTypes";
+import type { RunAgentOptions, StopSignal } from "./loopTypes";
 import type { AgentEvent, ChatReasoning, ProviderEvent, ResponsesReasoning, Step, ToolCall, WireMessage } from "./types";
 import type { Tool } from "./tools/types";
 import type { ToolSpec } from "./tools/schemas";
 import { OPTIONAL_BUILTIN_TOOLS } from "./deferredTools";
 import { ApiKeyPool } from "./provider/apiKeyPool";
+import { QuotaGuard } from "./quotaGuard";
+import * as fsp from "node:fs/promises";
+import * as nodeOs from "node:os";
+import * as nodePath from "node:path";
 
 type ScriptedTurn = ProviderEvent[] | ((request: StreamChatOpts) => ProviderEvent[] | Promise<ProviderEvent[]>);
 
@@ -41,6 +45,10 @@ const fixture = vi.hoisted(() => {
 });
 
 vi.mock("./provider", () => ({
+	// OAuthAccountSwitchError reads the status of the provider error it wraps.
+	ChatHTTPError: class ChatHTTPError extends Error {
+		constructor(public status: number, message: string, public retryAfterMs?: number) { super(message); this.name = "ChatHTTPError"; }
+	},
 	streamChat: async function* (options: StreamChatOpts) {
 		const turn = fixture.turns[fixture.requests.length];
 		fixture.requests.push(options);
@@ -110,6 +118,7 @@ vi.mock("../logging", () => ({ logError: vi.fn() }));
 import { runAgent, resolveCompactionThinkingLevel, compactionReasoning, findCompactionFallbackModel, describeCompactionFailure } from "./loop";
 import { writePlanTool } from "./tools/agent";
 import { TOOLS } from "./tools";
+import * as oauth from "./oauth";
 import * as cursorContext from "../context/cursorContext";
 import { mcpManager } from "../integrations/mcpClient";
 import * as codeSandbox from "./tools/codeSandbox";
@@ -1636,6 +1645,124 @@ describe("persistent collaborators, steering and goal evidence", () => {
     expectFinished(second.events, "Follow-up recorded.", 7);
   });
 
+  it("resumes two paused collaborators sent the same message instead of treating the second as a duplicate", async () => {
+    const paused = (id: string, evidence: string) => ({ id, title: id, model: "test-model", readonly: true, status: "interrupted" as const,
+      history: [{ kind: "user" as const, text: `Remake ${id}` }, { kind: "assistant" as const, calls: [], text: evidence }], mailbox: [], updatedAt: 1 });
+    const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [paused("home-03", "03 half done"), paused("home-04", "04 half done")] };
+    const message = "Quota reset. Continue your task from where you stopped.";
+    const { history } = await run([
+      toolTurn(
+        call("Task", { prompt: message, description: "Resume 03", resume: "home-03", run_in_background: true }, "resume-03"),
+        call("Task", { prompt: message, description: "Resume 04", resume: "home-04", run_in_background: true }, "resume-04"),
+      ),
+      answer("03 finished."),
+      answer("04 finished."),
+      answer("Both resumed."),
+    ], { contextState, promptCacheKey: "homes" });
+    const outputs = history.filter(step => step.kind === "tool-result").map(step => step.kind === "tool-result" ? step.output : "");
+    expect(outputs.join("\n")).not.toContain("already running");
+    expect(fixture.requests.map(r => r.promptCacheKey).filter(key => key?.includes("/task/")).sort()).toEqual(["homes/task/home-03", "homes/task/home-04"]);
+  });
+
+  describe("resuming a collaborator after its prompt cache expired", () => {
+    const tempDir = () => fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-resume-"));
+    const longAgo = Date.now() - 2 * 3_600_000;
+    const cold = (extra: Partial<import("./collaborationState").Collaborator> = {}) => ({
+      id: "home-04", title: "Remake home 04", model: "test-model", readonly: true, status: "interrupted" as const,
+      history: [{ kind: "user" as const, text: "Remake 04.png" }, { kind: "assistant" as const, calls: [], text: "Painted the walls; furniture next." }],
+      mailbox: [], updatedAt: longAgo, lastPromptAt: longAgo, lastPromptTokens: 90_000, cacheTtlMs: 3_600_000, ...extra,
+    });
+    const resume = (id = "resume") => toolTurn(call("Task", { prompt: "Quota reset. Continue.", description: "Resume 04", resume: "home-04" }, id));
+    const childRequest = () => fixture.requests.find(r => r.promptCacheKey === "homes/task/home-04" && !JSON.stringify(r.messages).includes("Write a continuation checkpoint"));
+
+    it("starts from a checkpoint written after its last request instead of replaying the history", async () => {
+      const dir = await tempDir();
+      const file = nodePath.join(dir, "04.md");
+      await fsp.writeFile(file, "## Goal\nRemake 04\n## Progress\nWalls painted");
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold({ checkpoint: file, checkpointAt: longAgo + 1 })] };
+      const waitForSubagentCheckpointDecision = vi.fn();
+      await run([resume(), answer("04 finished."), answer("Done.")], { contextState, promptCacheKey: "homes", checkpointDir: dir, waitForSubagentCheckpointDecision });
+      const sent = JSON.stringify(childRequest()?.messages);
+      expect(sent).toContain("Walls painted");
+      expect(sent).not.toContain("furniture next");
+      expect(waitForSubagentCheckpointDecision).not.toHaveBeenCalled();
+      expect(contextState.agents![0].historyFromCheckpoint).toBe(file);
+    });
+
+    it("sends the card the collaborator's past history, as it was before the checkpoint replaced it", async () => {
+      const dir = await tempDir();
+      const file = nodePath.join(dir, "04.md");
+      await fsp.writeFile(file, "## Goal\nRemake 04");
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold({ checkpoint: file, checkpointAt: longAgo + 1 })] };
+      const { events } = await run([resume(), answer("04 finished."), answer("Done.")], { contextState, promptCacheKey: "homes", checkpointDir: dir });
+      const resumedEvent = events.find(e => e.type === "subagent-event" && e.event.type === "subagent-resumed");
+      expect(resumedEvent).toMatchObject({ callId: "resume", event: { agentId: "home-04", prompt: "Quota reset. Continue.", checkpoint: file, history: cold().history } });
+    });
+
+    it("asks before replaying an uncached history, and reports a cancelled resume to the parent", async () => {
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold()] };
+      const waitForSubagentCheckpointDecision = vi.fn(async () => ({ action: "cancel" as const }));
+      const { history } = await run([resume(), answer("Left 04 paused.")], { contextState, promptCacheKey: "homes", checkpointDir: await tempDir(), waitForSubagentCheckpointDecision });
+      expect(waitForSubagentCheckpointDecision).toHaveBeenCalledWith(expect.objectContaining({ kind: "resume-cold", agentId: "home-04", callId: "resume", tokens: 90_000 }), expect.any(Function), expect.anything());
+      expect(childRequest()).toBeUndefined();
+      expect(history).toContainEqual(expect.objectContaining({ kind: "tool-result", callId: "resume", output: expect.stringContaining("deliberately cancelled") }));
+      expect(contextState.agents![0]).toMatchObject({ status: "interrupted", history: cold().history });
+    });
+
+    it("writes the checkpoint with the picked model and starts from it", async () => {
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold()] };
+      const waitForSubagentCheckpointDecision = vi.fn(async (_request: unknown, write: import("./loopTypes").SubagentCheckpointWriter) => {
+        const { record } = await write({ model: "writer-model" });
+        return { action: "checkpoint" as const, record: record! };
+      });
+      // The writer runs before the child: Task call, writer, child, parent.
+      await run([
+        resume(),
+        request => { expect(request.model).toBe("writer-model"); return answer("## Goal\nRemake 04\n## Progress\nWalls painted"); },
+        answer("04 finished."),
+        answer("Done."),
+      ], { contextState, promptCacheKey: "homes", checkpointDir: await tempDir(), waitForSubagentCheckpointDecision });
+      const sent = JSON.stringify(childRequest()?.messages);
+      expect(sent).toContain("Walls painted");
+      expect(sent).not.toContain("furniture next");
+      expect(contextState.agents![0].checkpoint).toMatch(/agent-home-04\.md$/);
+    });
+
+    it("replays the saved history when the user skips the checkpoint", async () => {
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold()] };
+      const waitForSubagentCheckpointDecision = vi.fn(async () => ({ action: "skip" as const }));
+      await run([resume(), answer("04 finished."), answer("Done.")], { contextState, promptCacheKey: "homes", checkpointDir: await tempDir(), waitForSubagentCheckpointDecision });
+      expect(JSON.stringify(childRequest()?.messages)).toContain("furniture next");
+    });
+
+    it("does not ask while the collaborator's cache is still warm", async () => {
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [cold({ lastPromptAt: Date.now() - 60_000, updatedAt: Date.now() })] };
+      const waitForSubagentCheckpointDecision = vi.fn();
+      await run([resume(), answer("04 finished."), answer("Done.")], { contextState, promptCacheKey: "homes", checkpointDir: await tempDir(), waitForSubagentCheckpointDecision });
+      expect(waitForSubagentCheckpointDecision).not.toHaveBeenCalled();
+      expect(JSON.stringify(childRequest()?.messages)).toContain("furniture next");
+    });
+
+    it("asks who writes a checkpoint that failed when the subagent paused, and resumes from it later", async () => {
+      const guard = new QuotaGuard({ percent: 2, fetchLimits: async () => [] });
+      const contextState: NonNullable<RunAgentOptions["contextState"]> = {};
+      const waitForSubagentCheckpointDecision = vi.fn(async (_request: unknown, write: import("./loopTypes").SubagentCheckpointWriter) => {
+        const { record } = await write({ model: "writer-model" });
+        return { action: "checkpoint" as const, record: record! };
+      });
+      const { history } = await run([
+        toolTurn(call("Task", { prompt: "Inspect worker.ts", description: "Inspect" }, "child")),
+        () => { guard.tripped = { percent: 1, label: "Session (5h)", resetAt: Date.now() + 60_000 }; return toolTurn(call("Read", { path: "worker.ts" }, "child-read")); },
+        () => { throw new Error("429: rate limited"); },
+        request => { expect(request.model).toBe("writer-model"); return answer("## Goal\nInspect worker.ts"); },
+        answer("## Goal\nParent work"),
+      ], { quotaGuard: guard, checkpointDir: await tempDir(), contextState, waitForQuotaReset: vi.fn(async () => "timer" as const), waitForSubagentCheckpointDecision });
+      expect(waitForSubagentCheckpointDecision).toHaveBeenCalledWith(expect.objectContaining({ kind: "pause-failed", agentId: "child", callId: "child" }), expect.any(Function), expect.anything());
+      expect(contextState.agents![0].checkpoint).toMatch(/agent-child\.md$/);
+      expect(history).toContainEqual(expect.objectContaining({ callId: "child", output: expect.stringContaining("checkpoint") }));
+    });
+  });
+
   it("queues a message for an idle collaborator without silently starting another run", async () => {
     const contextState: NonNullable<RunAgentOptions["contextState"]> = { agents: [{ id: "saved-agent", title: "Review", model: "test-model", readonly: true,
       status: "running", history: [{ kind: "assistant", calls: [], text: "Previous evidence" }], mailbox: [], updatedAt: 1 }] };
@@ -1971,6 +2098,298 @@ describe("batch ordering and abort registration", () => {
     expect(aborts.has("read-1")).toBe(true);
     aborts.get("read-1")!();
     expect(toolSignal?.aborted).toBe(false);
+  });
+
+  it("stops at the quota guard, checkpoints from the cached prefix, waits, and hands off", async () => {
+    const dir = await fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-guard-"));
+    const guard = new QuotaGuard({ percent: 2, fetchLimits: async () => [] });
+    const waitForQuotaReset = vi.fn(async () => "timer" as const);
+    const contextState: NonNullable<RunAgentOptions["contextState"]> = {};
+    const { events, history } = await run([
+      () => { guard.tripped = { percent: 1.5, label: "Session (5h)", resetAt: Date.now() + 60_000 }; return toolTurn(call("Read", { path: "a.ts" }, "read-1")); },
+      answer("## Goal\nFinish the parser"),
+    ], { quotaGuard: guard, checkpointDir: dir, contextState, waitForQuotaReset });
+
+    const checkpointRequest = fixture.requests[1];
+    const firstRequest = fixture.requests[0];
+    // Same prefix as the real request, plus one instruction: billed as a cache read.
+    expect(checkpointRequest.messages.slice(0, firstRequest.messages.length)).toEqual(firstRequest.messages);
+    expect(JSON.stringify(checkpointRequest.messages.at(-1))).toContain("continuation checkpoint");
+    expect(checkpointRequest.tools).toEqual(firstRequest.tools);
+    expect(waitForQuotaReset).toHaveBeenCalledOnce();
+    expect(events).toContainEqual(expect.objectContaining({ type: "retry", guard: expect.objectContaining({ threshold: 2, label: "Session (5h)" }) }));
+    expect(contextState.handoff?.reason).toBe("quota-guard");
+    expect(await fsp.readFile(contextState.handoff!.checkpoint.path, "utf8")).toContain("Finish the parser");
+    // The checkpoint request never enters the conversation.
+    expect(history.some(step => step.kind === "user" && step.text.includes("continuation checkpoint"))).toBe(false);
+    expect(events).toContainEqual({ type: "run-status", status: "finished" });
+  });
+
+  it("writes an idle checkpoint without adding a turn", async () => {
+    const dir = await fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-idle-"));
+    const history: Step[] = [{ kind: "user", text: "Earlier request" }, { kind: "assistant", text: "Earlier answer", calls: [] }];
+    const contextState: NonNullable<RunAgentOptions["contextState"]> = {};
+    await run([answer("## Goal\nEarlier request")], { checkpointOnly: true, checkpointDir: dir, history, contextState, prompt: "" });
+    expect(history).toHaveLength(2);
+    expect(contextState.savedCheckpoint?.reason).toBe("idle");
+  });
+
+  describe("serving account and checkpoint events", () => {
+    type State = NonNullable<RunAgentOptions["contextState"]>;
+    const saved = (): Step[] => [{ kind: "user", text: "Earlier request" }, { kind: "assistant", text: "Earlier answer", calls: [] }];
+    const tempDir = () => fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-serving-"));
+    const checkpoints = (events: AgentEvent[]) => events.filter(event => event.type === "checkpoint");
+
+    it("records the serving account and its cache point from usage", async () => {
+      const contextState: State = {};
+      await run([[{ type: "usage", promptTokens: 120_000, accountId: "claude-code:a" }, ...answer("Done.")]], { oauthKind: "claude-code", contextState });
+      expect(contextState.servingAccount).toBe("claude-code:a");
+      expect(contextState.accountCache?.["claude-code:a"]).toMatchObject({ tokens: 120_000, ttlMs: 3_600_000, steps: 1, at: expect.any(Number) });
+    });
+
+    it("sends later requests with the serving account as the preference", async () => {
+      await run([answer("Done.")], { oauthKind: "claude-code", contextState: { servingAccount: "claude-code:a" } });
+      expect(fixture.requests[0].oauthPreferAccountId).toBe("claude-code:a");
+      expect(fixture.requests[0].oauthAccountId).toBeUndefined();
+    });
+
+    it("ignores a serving account of another provider kind", async () => {
+      await run([answer("Done.")], { oauthKind: "claude-code", contextState: { servingAccount: "codex:a" } });
+      expect(fixture.requests[0].oauthPreferAccountId).toBeUndefined();
+    });
+
+    it("pins the checkpoint request to the serving account on Auto", async () => {
+      await run([answer("## Goal\nEarlier request")], { checkpointOnly: true, checkpointDir: await tempDir(), history: saved(), contextState: { servingAccount: "claude-code:b" }, oauthKind: "claude-code", prompt: "" });
+      expect(fixture.requests[0].oauthAccountId).toBe("claude-code:b");
+    });
+
+    it("emits running then done for a checkpoint, with reason and path", async () => {
+      const contextState: State = {};
+      const { events } = await run([answer("## Goal\nEarlier request")], { checkpointOnly: true, checkpointReason: "manual", checkpointDir: await tempDir(), history: saved(), contextState, prompt: "" });
+      expect(checkpoints(events)).toEqual([
+        { type: "checkpoint", status: "running", reason: "manual" },
+        { type: "checkpoint", status: "done", reason: "manual", path: expect.any(String), at: expect.any(Number) },
+      ]);
+      expect(contextState.savedCheckpoint?.reason).toBe("manual");
+    });
+
+    it("emits failed when the checkpoint request throws, and aborted when the signal aborts", async () => {
+      const failed = await run([() => { throw new Error("upstream down"); }], { checkpointOnly: true, checkpointDir: await tempDir(), history: saved(), contextState: {}, prompt: "" });
+      expect(checkpoints(failed.events)).toEqual([
+        { type: "checkpoint", status: "running", reason: "idle" },
+        { type: "checkpoint", status: "failed", reason: "idle", error: expect.stringContaining("upstream down") },
+      ]);
+      fixture.requests.length = 0; fixture.turns.length = 0;
+      const abort = new AbortController();
+      const contextState: State = {};
+      const aborted = await run([() => { abort.abort(); throw abort.signal.reason; }], { checkpointOnly: true, checkpointDir: await tempDir(), history: saved(), contextState, prompt: "", signal: abort.signal });
+      expect(checkpoints(aborted.events).map(event => event.status)).toEqual(["running", "aborted"]);
+      expect(contextState.savedCheckpoint).toBeUndefined();
+    });
+
+    it("emits nothing when there is nowhere to write a checkpoint", async () => {
+      const { events } = await run([], { checkpointOnly: true, history: saved(), contextState: {}, prompt: "" });
+      expect(checkpoints(events)).toEqual([]);
+      expect(fixture.requests).toEqual([]);
+    });
+
+    it("emits no checkpoint event from a subagent", async () => {
+      const guard = new QuotaGuard({ percent: 2, fetchLimits: async () => [] });
+      const contextState: State = {};
+      const { events } = await run([
+        toolTurn(call("Task", { prompt: "Inspect worker.ts", description: "Inspect" }, "child")),
+        () => { guard.tripped = { percent: 1.5, label: "Session (5h)", resetAt: Date.now() + 60_000 }; return toolTurn(call("Read", { path: "worker.ts" }, "child-read")); },
+        answer("## Goal\nInspect worker.ts"),
+        answer("## Goal\nParent work"),
+      ], { quotaGuard: guard, checkpointDir: await tempDir(), contextState, waitForQuotaReset: vi.fn(async () => "timer" as const) });
+      expect(contextState.agents?.[0].checkpoint).toEqual(expect.any(String));
+      expect(events.filter(event => event.type === "subagent-event" && event.event.type === "checkpoint")).toEqual([]);
+      expect(checkpoints(events).map(event => event.status)).toEqual(["running", "done"]);
+    });
+
+    it("keeps a subagent on the account that served it", async () => {
+      const contextState: State = {};
+      await run([
+        toolTurn(call("Task", { prompt: "Inspect worker.ts", description: "Inspect" }, "child")),
+        [{ type: "usage", promptTokens: 500, accountId: "claude-code:b" }, ...toolTurn(call("Read", { path: "worker.ts" }, "child-read"))],
+        request => { expect(request.oauthPreferAccountId).toBe("claude-code:b"); return answer("Inspected."); },
+        answer("Done."),
+      ], { oauthKind: "claude-code", contextState });
+      expect(contextState.agents?.[0].servingAccount).toBe("claude-code:b");
+      expect(contextState.servingAccount).toBeUndefined();
+    });
+  });
+
+  describe("checkpoint stops and account moves", () => {
+    type State = NonNullable<RunAgentOptions["contextState"]>;
+    const tempDir = () => fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-switch-"));
+    const checkpoints = (events: AgentEvent[]) => events.filter(event => event.type === "checkpoint");
+    const trip = (guard: QuotaGuard) => { guard.tripped = { percent: 1.5, label: "Session (5h)", resetAt: Date.now() + 60_000 }; };
+    const switchError = () => new oauth.OAuthAccountSwitchError("claude-code:a", new Error("overloaded"));
+    const armed = async (extra: Partial<RunAgentOptions> = {}) => ({
+      oauthKind: "claude-code" as const, checkpointDir: await tempDir(), accountSwitchCheckpoints: true,
+      contextState: { servingAccount: "claude-code:a", lastPromptTokens: 150_000 } as State,
+      stopSignal: {} as StopSignal, findNextAccount: vi.fn(async () => "claude-code:b" as string | undefined),
+      ...extra,
+    });
+
+    it("stops for a manual checkpoint at the next boundary and ends the run", async () => {
+      const stopSignal: StopSignal = {};
+      const contextState: State = {};
+      const waitForQuotaReset = vi.fn(async () => "timer" as const);
+      const { events, history } = await run([
+        () => { stopSignal.requested = "manual"; return toolTurn(call("Read", { path: "a.ts" }, "read-1")); },
+        answer("## Goal\nFinish the parser"),
+      ], { stopSignal, checkpointDir: await tempDir(), contextState, waitForQuotaReset });
+      expect(contextState.savedCheckpoint?.reason).toBe("manual");
+      expect(contextState.handoff).toBeUndefined();
+      expect(waitForQuotaReset).not.toHaveBeenCalled();
+      expect(stopSignal.requested).toBeUndefined();
+      expect(history.at(-1)).toMatchObject({ kind: "assistant", text: expect.stringContaining("manual checkpoint") });
+      expect(events).toContainEqual({ type: "run-status", status: "finished" });
+      expect(fixture.requests).toHaveLength(2);
+    });
+
+    it("lets a running subagent checkpoint before the parent on a manual stop", async () => {
+      const stopSignal: StopSignal = {};
+      const contextState: State = {};
+      let childAtParentCheckpoint: { checkpoint?: string; status?: string } | undefined;
+      await run([
+        toolTurn(call("Task", { prompt: "Inspect worker.ts", description: "Inspect" }, "child")),
+        () => { stopSignal.requested = "manual"; return toolTurn(call("Read", { path: "worker.ts" }, "child-read")); },
+        answer("## Goal\nInspect worker.ts"),
+        () => { const agent = contextState.agents?.[0]; childAtParentCheckpoint = { checkpoint: agent?.checkpoint, status: agent?.status }; return answer("## Goal\nParent work"); },
+      ], { stopSignal, checkpointDir: await tempDir(), contextState });
+      expect(childAtParentCheckpoint).toEqual({ checkpoint: expect.any(String), status: "interrupted" });
+      expect(contextState.savedCheckpoint?.reason).toBe("manual");
+      expect(fixture.requests).toHaveLength(4);
+    });
+
+    it("writes one checkpoint when the manual stop is requested twice", async () => {
+      const stopSignal: StopSignal = {};
+      const dir = await tempDir();
+      const { events } = await run([
+        () => { stopSignal.requested = "manual"; return toolTurn(call("Read", { path: "a.ts" }, "read-1")); },
+        () => { stopSignal.requested = "manual"; return answer("## Goal\nFinish the parser"); },
+      ], { stopSignal, checkpointDir: dir, contextState: {} });
+      expect(checkpoints(events).map(event => event.status)).toEqual(["running", "done"]);
+      expect(await fsp.readdir(dir)).toHaveLength(1);
+      expect(stopSignal.requested).toBeUndefined();
+    });
+
+    it("moves to another account at 2% on Auto with the first strategy, without waiting", async () => {
+      const guard = new QuotaGuard({ percent: 2, fetchLimits: async () => [] });
+      const waitForQuotaReset = vi.fn(async () => "timer" as const);
+      const findNextAccount = vi.fn(async () => "claude-code:b" as string | undefined);
+      const contextState: State = { servingAccount: "claude-code:a" };
+      const { events } = await run([
+        () => { trip(guard); return toolTurn(call("Read", { path: "a.ts" }, "read-1")); },
+        answer("## Goal\nFinish the parser"),
+      ], { oauthKind: "claude-code", quotaGuard: guard, checkpointDir: await tempDir(), contextState, waitForQuotaReset, findNextAccount });
+      expect(waitForQuotaReset).not.toHaveBeenCalled();
+      expect(findNextAccount).toHaveBeenCalledWith("claude-code", expect.objectContaining({ exclude: "claude-code:a", belowPercent: 2 }));
+      expect(contextState.handoff).toMatchObject({ reason: "account-switch", servingAccount: "claude-code:b" });
+      expect(contextState.handoff?.checkpoint.reason).toBe("quota-guard");
+      expect(events.filter(event => event.type === "retry")).toEqual([]);
+      expect(events).toContainEqual({ type: "run-status", status: "finished" });
+    });
+
+    it("waits for the reset at 2% when no other account is available", async () => {
+      const guard = new QuotaGuard({ percent: 2, fetchLimits: async () => [] });
+      const waitForQuotaReset = vi.fn(async () => "timer" as const);
+      const findNextAccount = vi.fn(async () => undefined);
+      const contextState: State = { servingAccount: "claude-code:a" };
+      await run([
+        () => { trip(guard); return toolTurn(call("Read", { path: "a.ts" }, "read-1")); },
+        answer("## Goal\nFinish the parser"),
+      ], { oauthKind: "claude-code", quotaGuard: guard, checkpointDir: await tempDir(), contextState, waitForQuotaReset, findNextAccount });
+      expect(findNextAccount).toHaveBeenCalledOnce();
+      expect(waitForQuotaReset).toHaveBeenCalledOnce();
+      expect(contextState.handoff?.reason).toBe("quota-guard");
+      expect(contextState.handoff?.servingAccount).toBeUndefined();
+    });
+
+    it.each([
+      ["a pinned account", { oauthAccountId: "claude-code:a" }, "first"],
+      ["a non-first strategy", {}, "round-robin"],
+    ] as const)("waits for the reset at 2% on %s", async (_name, extra, strategy) => {
+      vi.spyOn(oauth, "getBalanceStrategy").mockReturnValue(strategy);
+      const guard = new QuotaGuard({ percent: 2, fetchLimits: async () => [] });
+      const waitForQuotaReset = vi.fn(async () => "timer" as const);
+      const findNextAccount = vi.fn(async () => "claude-code:b" as string | undefined);
+      const contextState: State = {};
+      await run([
+        () => { trip(guard); return toolTurn(call("Read", { path: "a.ts" }, "read-1")); },
+        answer("## Goal\nFinish the parser"),
+      ], { oauthKind: "claude-code", quotaGuard: guard, checkpointDir: await tempDir(), contextState, waitForQuotaReset, findNextAccount, ...extra });
+      expect(findNextAccount).not.toHaveBeenCalled();
+      expect(waitForQuotaReset).toHaveBeenCalledOnce();
+      expect(contextState.handoff?.reason).toBe("quota-guard");
+    });
+
+    it("checkpoints on the failing account and hands off on a forced switch", async () => {
+      const options = await armed();
+      const { events, history } = await run([() => { throw switchError(); }, answer("## Goal\nFinish the parser")], options);
+      expect(fixture.requests[0].oauthNoFailover).toBe(true);
+      expect(fixture.requests[1].oauthAccountId).toBe("claude-code:a");
+      expect(JSON.stringify(fixture.requests[1].messages.at(-1))).toContain("continuation checkpoint");
+      expect(options.findNextAccount).toHaveBeenCalledWith("claude-code", expect.objectContaining({ exclude: "claude-code:a" }));
+      expect(options.contextState.handoff).toMatchObject({ reason: "account-switch", servingAccount: "claude-code:b", checkpoint: { reason: "account-switch" } });
+      expect(options.stopSignal.requested).toBeUndefined();
+      expect(history.at(-1)).toMatchObject({ kind: "assistant", text: expect.stringContaining("another account") });
+      expect(events.filter(event => event.type === "error")).toEqual([]);
+      expect(events).toContainEqual({ type: "run-status", status: "finished" });
+    });
+
+    it("asks which model writes the checkpoint when the failing account cannot", async () => {
+      const record = { path: "/tmp/elsewhere.md", at: 1, reason: "account-switch" as const };
+      const waitForCheckpointDecision = vi.fn(async () => ({ action: "checkpoint" as const, record }));
+      const options = await armed({ waitForCheckpointDecision });
+      const { events } = await run([() => { throw switchError(); }, () => { throw new Error("still down"); }], options);
+      expect(waitForCheckpointDecision).toHaveBeenCalledWith({ tokens: 150_000, error: "overloaded" }, expect.anything());
+      expect(options.contextState.handoff?.checkpoint).toBe(record);
+      expect(options.contextState.handoff).toMatchObject({ reason: "account-switch", servingAccount: "claude-code:b" });
+      expect(checkpoints(events)).toContainEqual(expect.objectContaining({ status: "failed", reason: "account-switch" }));
+      expect(events).toContainEqual({ type: "run-status", status: "finished" });
+    });
+
+    it("retries the same account when the decision is retry", async () => {
+      const waitForCheckpointDecision = vi.fn(async () => ({ action: "retry" as const }));
+      const options = await armed({ waitForCheckpointDecision });
+      const { events } = await run([() => { throw switchError(); }, () => { throw new Error("still down"); }, answer("Done.")], options);
+      expect(fixture.requests[2].oauthPreferAccountId).toBe("claude-code:a");
+      expect(fixture.requests[2].messages).toEqual(fixture.requests[0].messages);
+      expect(options.contextState.handoff).toBeUndefined();
+      expect(options.stopSignal.requested).toBeUndefined();
+      expectFinished(events, "Done.", 3);
+    });
+
+    it("fails over as before when nothing can decide about the checkpoint", async () => {
+      const options = await armed();
+      const { events } = await run([() => { throw switchError(); }, () => { throw new Error("still down"); }, answer("Done.")], options);
+      expect(fixture.requests[2].oauthNoFailover).toBeUndefined();
+      expect(options.contextState.handoff).toBeUndefined();
+      expectFinished(events, "Done.", 3);
+    });
+
+    it.each([
+      ["under the threshold", { contextState: { servingAccount: "claude-code:a", lastPromptTokens: 50_000 } }],
+      ["on a pinned account", { oauthAccountId: "claude-code:a" }],
+      ["with the feature off", { accountSwitchCheckpoints: false }],
+      ["without a checkpoint directory", { checkpointDir: undefined }],
+    ] as const)("does not arm the forced switch %s", async (_name, extra) => {
+      await run([answer("Done.")], await armed(extra as Partial<RunAgentOptions>));
+      expect(fixture.requests[0].oauthNoFailover).toBeUndefined();
+    });
+
+    it("does not arm the forced switch in a subagent", async () => {
+      await run([
+        toolTurn(call("Task", { prompt: "Inspect worker.ts", description: "Inspect" }, "child")),
+        answer("Inspected."),
+        answer("Done."),
+      ], await armed());
+      expect(fixture.requests.map(request => request.oauthNoFailover)).toEqual([true, undefined, true]);
+    });
   });
 
   it("pauses in-place on 429 with a resumeAt countdown and resumes when waitForQuotaReset resolves", async () => {

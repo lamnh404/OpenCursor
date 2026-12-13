@@ -949,6 +949,12 @@ export function App() {
                 <Row title="Auto Continue" desc="Automatically continue when the step limit is reached instead of pausing.">
                   <Toggle checked={features.autoContinue === true} onChange={(v) => setFeatures({ autoContinue: v })} />
                 </Row>
+                <Row title="Quota Guard (%)" desc="When a subscription quota window falls to this much remaining, every agent saves a checkpoint and waits for the reset, then continues in a new conversation from it (0 = off).">
+                  <NumInput value={features.quotaGuardPercent ?? 2} step="1" min="0" placeholder="2" onChange={(v) => setFeatures({ quotaGuardPercent: v ?? 0 })} />
+                </Row>
+                <Row title="Cold-Start Checkpoints" desc="Before an idle chat's prompt cache expires, save a checkpoint; a message sent after expiry continues from it in a new conversation instead of resending the full history.">
+                  <Toggle checked={features.coldStartCheckpoints !== false} onChange={(v) => setFeatures({ coldStartCheckpoints: v })} />
+                </Row>
               </Group>
 
               <div className="section-label">Tool Timeouts</div>

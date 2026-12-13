@@ -10,7 +10,7 @@
 import { streamChat, SamplingParams, ModelParams } from "./provider";
 import { isRefusalError } from "./provider/refusal";
 import { responseTokenReservation } from "./providerLimits";
-import { clearOAuthCooldowns, getOAuthQuotaLimits, type OAuthKind } from "./oauth";
+import { clearOAuthCooldowns, getBalanceStrategy, getOAuthQuotaLimits, nextAvailableAccount, OAuthAccountSwitchError, type OAuthKind } from "./oauth";
 import { getThinkingLevels } from "./oauth/protocols/providers/thinkingLevels.js";
 import { geminiRejectsMinimalThinking } from "./provider/google";
 import { DEFAULT_QUOTA_BACKOFF_MS, MAX_QUOTA_RETRIES, resolveQuotaResumeAt, waitUntilQuotaResumeAt } from "./quotaRetry";
@@ -46,9 +46,9 @@ import { restoreContext, saveContext } from "./contextState";
 import { buildUserInfoBlock, buildOpenFilesBlock } from "../context/cursorContext";
 import { mcpManager, formatMcpToolResult, mcpResultForCode } from "../integrations/mcpClient";
 import { firstMcpImage } from "../integrations/mcpContent";
-import type { AgentEvent, Attachment, ChatReasoning, Mode, ResponsesReasoning, Step, ToolCall, ToolSchema } from "./types";
+import type { AgentEvent, AnthropicThinking, Attachment, ChatReasoning, Mode, ResponsesReasoning, Step, ToolCall, ToolSchema } from "./types";
 import type { SubagentDef } from "../stores/featureStore";
-import type { RunAgentOptions } from "./loopTypes";
+import type { RunAgentOptions, StopSignal, SubagentCheckpointDecision, SubagentCheckpointRequest } from "./loopTypes";
 import { buildTeamsBlock, findSubagentByName, resolveTeamSubagents } from "./teams";
 import {
 	streamPolicyFor,
@@ -65,6 +65,9 @@ import { toolSignature, unknownArguments } from "./tools/codeToolSignatures";
 import { DEFAULT_SANDBOX_LIMITS, formatSandboxResult, runSandboxedCode, toolAlias, toolAliases } from "./tools/codeSandbox";
 import { VerificationLedger } from "./verification";
 import type { Collaborator } from "./collaborationState";
+import { CHECKPOINT_INSTRUCTION, CHECKPOINT_MAX_TOKENS, IDLE_CHECKPOINT_MIN_TOKENS, SUBAGENT_RESUME_PROMPT_MIN_TOKENS, cacheTtlMs, checkpointResumeHistory, isCacheCold, readCheckpoint, writeCheckpointFile, type CheckpointRecord, type ContinuationReason } from "./checkpoint";
+import type { ContextState } from "./contextState";
+import { QuotaGuard } from "./quotaGuard";
 import { withExecutionProfile, configuredExecutionProfile, assertExecutionPath, currentExecutionProfile } from "./execution";
 import { disposeBrowserSession } from "./tools/browser";
 
@@ -409,6 +412,14 @@ export async function runAgent(opts: RunAgentOptions): Promise<void> {
 	return withWorkspaceRoot(opts.workspaceRoot, () => withExecutionProfile(opts.executionProfile ?? configuredExecutionProfile(), getWorkspaceRoot(), () => runAgentInWorkspace(opts)));
 }
 
+/** A collaborator's saved transcript for display above its resume; tool output and images are clipped so the event stays small. */
+function resumeDisplayHistory(history: Step[]): Step[] {
+	return history.map((step): Step => step.kind === "tool-result"
+		? { kind: "tool-result", callId: step.callId, name: step.name, status: step.status, output: clip(step.output, 2000), ...(step.outcome ? { outcome: step.outcome } : {}) }
+		: step.kind === "user" ? { kind: "user", text: step.text, ...(step.synthetic ? { synthetic: true } : {}) }
+		: { kind: "assistant", text: step.text, calls: step.calls, ...(step.thinking ? { thinking: step.thinking } : {}) });
+}
+
 const INTERRUPTED_STOP_NOTE = "The user stopped the previous run. Earlier tool calls and results retain the observations and outcomes already recorded; the last assistant response may be incomplete. Continue from that evidence when requested, checking only unfinished or potentially changed work.";
 const CHECKPOINT_CONTINUE_NOTE = "Continue from the last checkpoint without repeating completed work.";
 
@@ -503,6 +514,14 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	// Mutable: a quota wake may move the run to another account or back to Auto.
 	let oauthAccountId = opts.oauthAccountId;
 	const pinnedAccountFor = (kind?: OAuthKind) => kind && oauthAccountId?.startsWith(`${kind}:`) ? oauthAccountId : undefined;
+	// The account whose prompt cache holds this conversation. Unpinned requests
+	// prefer it, so a recovered first account does not take the chat back cold.
+	let servingAccount = isSubagent ? opts.servingAccount : opts.contextState?.servingAccount;
+	const servingAccountFor = (kind?: OAuthKind) => kind && servingAccount?.startsWith(`${kind}:`) ? servingAccount : undefined;
+	// Only an unpinned chat on the first-account strategy has a predictable next account to move to.
+	const autoFirst = () => !!oauthKind && !pinnedAccountFor(oauthKind) && getBalanceStrategy(oauthKind) === "first";
+	const findNextAccount = opts.findNextAccount ?? nextAvailableAccount;
+	const stopSignal: StopSignal = opts.stopSignal ?? {};
 	let chatOnly = !!oauthKind && !supportsOAuthTools(oauthKind);
 	const switchModel = async (chosenModel: string): Promise<void> => {
 		const switched = (await opts.resolveModelOptions?.(chosenModel)) ?? {};
@@ -552,6 +571,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	// replaces entries via spread (never mutates originals), and new steps are
 	// pushed as fresh objects.
 	const history: Step[] = restoreContext(persistedHistory, opts.contextState);
+	// A handoff belongs to the run that set it; a later run in this conversation must not replay it.
+	if (opts.contextState && !opts.checkpointOnly) opts.contextState.handoff = undefined;
 	const runStart = checkpointResume.resumeFromIndex;
 	const archive = new ContextArchive();
 	archive.prepareSteps(persistedHistory);
@@ -593,6 +614,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	const roster = teamRoster?.length ? teamRoster : customSubagents;
 	const background = new BackgroundTasks();
 	const activeAgents = new Map<string, { abort: AbortController; promise: Promise<void> }>();
+	// Collaborators whose resume waits on the user's checkpoint decision.
+	const decidingAgents = new Set<string>();
 	let childSequence = 0;
 	const started = Date.now();
 	const instructionFingerprints = new Set<string>();
@@ -727,14 +750,11 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			if (taskOpts?.fileAttachments?.length) {
 				subPrompt = `${subPrompt}\n\n<attached_files>\n${taskOpts.fileAttachments.join("\n")}\n</attached_files>`;
 			}
-			const taskKey = createHash("sha256").update(JSON.stringify([subPrompt.trim(), subModel, subReadonly, subagentName])).digest("hex");
+			// A resume targets one collaborator; the same message sent to two of them is not a duplicate.
+			const taskKey = createHash("sha256").update(JSON.stringify([resumed?.id ?? "", subPrompt.trim(), subModel, subReadonly, subagentName])).digest("hex");
 			const duplicate = background.findActive(taskKey);
 			if (duplicate) return `Task ${duplicate} is already running. Its result will be delivered automatically; continue independent work.`;
 			if (activeAgents.size >= background.limit) return `error: ${background.limit} collaborators are already running. Continue independent work or wait for a result.`;
-			const childId = resumed?.id ?? callId ?? `task_${Date.now()}_${++childSequence}`;
-			const collaborator: Collaborator = resumed ?? { id: childId, title: taskOpts?.description || subagentName || "subagent", type: subagentName, model: subModel, readonly: subReadonly, status: "running", history: taskOpts?.fork ? structuredClone(persistedHistory) : [], mailbox: [], updatedAt: Date.now() };
-			if (!resumed) collaborators.push(collaborator);
-			collaborator.status = "running"; collaborator.model = subModel; collaborator.readonly = subReadonly;
 			const parentRequests = persistedHistory.filter((s): s is Extract<Step, { kind: "user" }> => s.kind === "user" && !s.synthetic).map((s, i) => `User request ${i + 1}:\n${s.text}`).join("\n\n");
 			const parentSummary = history.find(s => s.kind === "user" && s.synthetic && s.text.startsWith("Earlier conversation summary"));
 			const inheritedContext = {
@@ -742,6 +762,127 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				userRequests: parentRequests,
 				summary: parentSummary?.kind === "user" ? clip(parentSummary.text, 4000) : undefined,
 			};
+			/**
+			 * Write a collaborator's checkpoint outside its run, with the model and
+			 * account the user picked (defaults: its own model and account).
+			 */
+			const writeSubagentCheckpoint = async (agent: Collaborator, cardId: string | undefined, pick: { model?: string; account?: string }, reason: ContinuationReason, sig: AbortSignal): Promise<{ record?: CheckpointRecord; error?: string }> => {
+				if (!opts.checkpointDir) return { error: "This conversation has no checkpoint directory." };
+				const writerModel = pick.model || agent.model;
+				const resolved = opts.resolveModelOptions ? await opts.resolveModelOptions(writerModel) : undefined;
+				const config = resolved ?? (writerModel === model ? { contextTokens, maxTokens, sampling, modelParams } : {});
+				const kind = "oauthKind" in config ? config.oauthKind : oauthKind;
+				const pin = pick.account !== undefined ? pick.account || undefined : agent.oauthAccountId ?? oauthAccountId;
+				// Only an unchanged writer can hit the collaborator's cache; a picked one is used as picked.
+				const ownWriter = pick.model === undefined && pick.account === undefined;
+				const state: ContextState = {};
+				let error: string | undefined;
+				await runAgent({
+					workspaceRoot: getWorkspaceRoot(),
+					executionProfile: currentExecutionProfile(),
+					checkpointOnly: true,
+					checkpointReason: reason,
+					checkpointDir: opts.checkpointDir,
+					isSubagent: true,
+					agentId: agent.id,
+					apiBaseUrl: config.apiBaseUrl !== undefined ? config.apiBaseUrl : apiBaseUrl,
+					apiKey: config.apiKey !== undefined ? config.apiKey : apiKey,
+					apiKeyPool: "apiKeyPool" in config ? config.apiKeyPool : apiKeyPool,
+					model: config.model ?? stripScope(writerModel),
+					anthropic: config.anthropic !== undefined ? config.anthropic : anthropic,
+					oauthKind: kind,
+					oauthAccountId: kind && pin?.startsWith(`${kind}:`) ? pin : undefined,
+					servingAccount: ownWriter ? agent.servingAccount : undefined,
+					maxTokens: config.maxTokens,
+					contextTokens: config.contextTokens,
+					modelParams: config.modelParams,
+					sampling: config.sampling,
+					mode: agent.readonly ? "ask" : "agent",
+					prompt: "",
+					history: agent.history,
+					contextState: state,
+					promptCacheKey: `${opts.promptCacheKey ?? shellSessionKey}/task/${agent.id}`,
+					systemPromptOverride: subSystemOverride,
+					inheritedContext,
+					enableFileReading,
+					enableTerminalSuggestions,
+					enableWorkspaceContext,
+					enableWebSearch: webSearchEnabled,
+					enableWebFetch: webFetchEnabled,
+					signal: sig,
+					emit: (event) => {
+						if (event.type === "checkpoint" && event.status === "failed") error = event.error;
+						if (event.type === "usage") emit({ ...event, model: event.model ?? writerModel, source: "summary" });
+						if (cardId && event.type === "checkpoint") emit({ type: "subagent-event", callId: cardId, event });
+					},
+				});
+				const record = state.savedCheckpoint;
+				if (!record) return { error: error ?? "The checkpoint could not be written." };
+				agent.checkpoint = record.path;
+				agent.checkpointAt = record.at;
+				return { record };
+			};
+			const askSubagentCheckpoint = (agent: Collaborator, kind: SubagentCheckpointRequest["kind"], cardId: string | undefined, reason: ContinuationReason, sig: AbortSignal): Promise<SubagentCheckpointDecision> => opts.waitForSubagentCheckpointDecision!({
+				agentId: agent.id, callId: cardId, title: agent.title, kind,
+				tokens: agent.lastPromptTokens ?? stepsTokens(agent.history),
+				model: agent.model, account: agent.oauthAccountId ?? oauthAccountId ?? "",
+			}, pick => writeSubagentCheckpoint(agent, cardId, pick, reason, sig), sig);
+			/**
+			 * A resume past the collaborator's cache lifetime starts from its
+			 * checkpoint. Without one, the user decides who writes one, whether to
+			 * replay the history uncached, or to cancel the resume.
+			 */
+			const prepareResume = async (agent: Collaborator, cardId: string | undefined, sig: AbortSignal): Promise<"run" | "cancel"> => {
+				if (!isCacheCold(agent.lastPromptAt ?? agent.updatedAt, agent.cacheTtlMs ?? cacheTtlMs(oauthKind))) return "run";
+				const startFrom = async (path: string): Promise<boolean> => {
+					const text = await readCheckpoint(path);
+					if (!text?.trim()) return false;
+					agent.history = checkpointResumeHistory(agent.history, path, text);
+					agent.historyFromCheckpoint = path;
+					agent.lastPromptTokens = undefined;
+					return true;
+				};
+				// A checkpoint older than the agent's last request misses later work.
+				const usable = agent.checkpoint && agent.checkpoint !== agent.historyFromCheckpoint && (agent.checkpointAt ?? 0) >= (agent.lastPromptAt ?? 0);
+				if (usable && await startFrom(agent.checkpoint!)) return "run";
+				if (agent.replayAccepted) { agent.replayAccepted = undefined; return "run"; }
+				if (!opts.waitForSubagentCheckpointDecision || !opts.checkpointDir) return "run";
+				if ((agent.lastPromptTokens ?? stepsTokens(agent.history)) < SUBAGENT_RESUME_PROMPT_MIN_TOKENS) return "run";
+				const decision = await askSubagentCheckpoint(agent, "resume-cold", cardId, "idle", sig);
+				if (decision.action === "cancel") return "cancel";
+				if (decision.action === "checkpoint") await startFrom(decision.record.path);
+				return "run";
+			};
+			// The card shows the collaborator's past work above the resume, so capture it before a checkpoint replaces it.
+			const pastHistory = resumed && callId !== resumed.id ? resumed.history : undefined;
+			if (resumed && !autoResumed) {
+				if (decidingAgents.has(resumed.id)) return `Collaborator ${resumed.id} is waiting for the user to decide how it resumes. Continue independent work.`;
+				decidingAgents.add(resumed.id);
+				let start: "run" | "cancel";
+				try {
+					start = await prepareResume(resumed, callId, subSignal ?? signal);
+				} catch (error) {
+					if ((subSignal ?? signal).aborted) return "(subagent cancelled)";
+					throw error;
+				} finally {
+					decidingAgents.delete(resumed.id);
+				}
+				if ((subSignal ?? signal).aborted) return "(subagent cancelled)";
+				if (start === "cancel") {
+					return `The user deliberately cancelled resuming collaborator ${resumed.id} (${resumed.title}) instead of replaying its history uncached. Its saved history and status are unchanged; it did not run. Decide what to do next: resume it later, do the remaining work another way, or drop it.`;
+				}
+			}
+			const childId = resumed?.id ?? callId ?? `task_${Date.now()}_${++childSequence}`;
+			const collaborator: Collaborator = resumed ?? { id: childId, title: taskOpts?.description || subagentName || "subagent", type: subagentName, model: subModel, readonly: subReadonly, status: "running", history: taskOpts?.fork ? structuredClone(persistedHistory) : [], mailbox: [], updatedAt: Date.now() };
+			if (!resumed) collaborators.push(collaborator);
+			collaborator.status = "running"; collaborator.model = subModel; collaborator.readonly = subReadonly;
+			if (resumed && callId) {
+				emit({ type: "subagent-event", callId, event: {
+					type: "subagent-resumed", agentId: resumed.id, at: Date.now(), prompt: subPrompt,
+					...(resumed.historyFromCheckpoint && resumed.history !== pastHistory ? { checkpoint: resumed.historyFromCheckpoint } : {}),
+					...(pastHistory ? { history: resumeDisplayHistory(pastHistory) } : {}),
+				} });
+			}
 			const resolvedChild = opts.resolveModelOptions ? await opts.resolveModelOptions(subModel) : undefined;
 			const childConfig = resolvedChild ?? (subModel === model ? { contextTokens, maxTokens, sampling, modelParams } : {});
 			const childBareModel = childConfig.model ?? stripScope(subModel);
@@ -770,6 +911,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			let finalText = "";
 			let childError = "";
 			let childPauseReason = "";
+			let pauseWhy = "";
+			let unwrittenPause: ContinuationReason | undefined;
 			const childReport = () => childAC.signal.aborted ? "(subagent cancelled)"
 				: childError ? `(subagent failed: ${childError})`
 					: childPauseReason ? `(subagent ${childPauseReason}; work is incomplete)${finalText ? `\n${finalText}` : ""}`
@@ -837,6 +980,25 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 					? (sig) => opts.waitForCompactionDecision!(sig, callId)
 					: undefined,
 				isSubagent: true,
+				agentId: childId,
+				quotaGuard,
+				checkpointDir: opts.checkpointDir,
+				servingAccount: collaborator.servingAccount ?? servingAccount,
+				onServingAccount: (accountId) => { collaborator.servingAccount = accountId; },
+				onPromptCache: (cache) => {
+					collaborator.lastPromptAt = cache.at;
+					collaborator.lastPromptTokens = cache.tokens;
+					collaborator.cacheTtlMs = cache.ttlMs;
+				},
+				stopSignal,
+				onQuotaGuardPause: (record, why, reason) => {
+					pauseWhy = why ?? `paused by the ${quotaGuard?.percent ?? ""}% quota rule`;
+					childPauseReason = `${pauseWhy}${record ? `; checkpoint ${record.path}` : ""}`;
+					if (record) {
+						collaborator.checkpoint = record.path;
+						collaborator.checkpointAt = record.at;
+					} else unwrittenPause = reason ?? "quota-guard";
+				},
 				inheritedContext,
 				// Nested Task disabled; child still needs hooks for compaction etc.
 				onHook,
@@ -852,6 +1014,18 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 					// UI stream only — not parent history. Coalesced via parent emit.
 					if (callId) emit({ type: "subagent-event", callId, event: e });
 				},
+			}).then(async () => {
+				// The pause could not write its checkpoint (usually the quota itself refused it): the user picks who writes it.
+				if (!unwrittenPause || !opts.waitForSubagentCheckpointDecision || !opts.checkpointDir || childAC.signal.aborted) return;
+				const decision = await askSubagentCheckpoint(collaborator, "pause-failed", callId, unwrittenPause, childAC.signal).catch((error) => {
+					if (!childAC.signal.aborted) logError("subagent.checkpoint-decision", error, { subagent: collaborator.id });
+					return undefined;
+				});
+				if (decision?.action === "checkpoint") childPauseReason = `${pauseWhy}; checkpoint ${decision.record.path}`;
+				else if (decision?.action === "skip") {
+					collaborator.replayAccepted = true;
+					childPauseReason = `${pauseWhy}; the user chose to continue without a checkpoint, so resuming replays its saved history`;
+				}
 			}).finally(() => {
 				collaborator.status = childAC.signal.aborted || childPauseReason ? "interrupted" : childError ? "failed" : "completed";
 				collaborator.result = childReport(); collaborator.updatedAt = Date.now(); activeAgents.delete(childId);
@@ -1152,6 +1326,71 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		}
 	};
 	cursorCtx = { ...cursorCtx, userInfo: `${baseUserInfo}\n\n${capabilityText()}`.trim() };
+
+	// The checkpoint request repeats the last request's system, tools and history
+	// byte for byte and appends one instruction, so the provider bills nearly all
+	// of it as a cache read. It never enters the conversation history.
+	const writeCheckpoint = async (reason: ContinuationReason, options?: { accountId?: string }): Promise<CheckpointRecord | undefined> => {
+		if (!opts.checkpointDir || !history.length) return undefined;
+		// A subagent's checkpoint is its parent's business; only the conversation's own shows a box.
+		// A checkpoint-only writer reports to whoever started it, never into a parent's transcript.
+		const report = (event: Omit<Extract<AgentEvent, { type: "checkpoint" }>, "type" | "reason">) => { if (!isSubagent || opts.checkpointOnly) emit({ type: "checkpoint", reason, ...event }); };
+		report({ status: "running" });
+		let text = "";
+		try {
+			for await (const ev of streamChat({
+				apiBaseUrl,
+				apiKey,
+				model,
+				apiKeyPool,
+				messages: buildMessages(system, [...history, { kind: "user", synthetic: true, text: CHECKPOINT_INSTRUCTION }]),
+				tools: schemasFor(mode),
+				maxTokens: maxTokens ?? CHECKPOINT_MAX_TOKENS,
+				promptCacheKey: opts.promptCacheKey ?? shellSessionKey,
+				sampling,
+				modelParams,
+				anthropic,
+				oauthKind,
+				// Only the account that served the conversation holds its cache; any
+				// other account would pay for the whole history to write a summary.
+				oauthAccountId: options?.accountId ?? pinnedAccountFor(oauthKind) ?? servingAccountFor(oauthKind),
+				signal,
+				maxRetries: 2,
+			})) {
+				if (ev.type === "text-delta") text += ev.text;
+				else if (ev.type === "usage") emit({ ...ev, type: "usage", model: ev.model ?? model, source: "summary", promptTokens: ev.promptTokens ?? 0, completionTokens: ev.completionTokens ?? 0, totalTokens: 0 });
+			}
+		} catch (error) {
+			if (signal.aborted) { report({ status: "aborted" }); return undefined; }
+			logError("agent.checkpoint", error, { model, reason, isSubagent: Boolean(isSubagent) });
+			report({ status: "failed", error: error instanceof Error ? error.message : String(error) });
+			return undefined;
+		}
+		if (signal.aborted) { report({ status: "aborted" }); return undefined; }
+		if (!text.trim()) { report({ status: "failed", error: "The model returned an empty checkpoint." }); return undefined; }
+		try {
+			const record = await writeCheckpointFile(opts.checkpointDir, { agentId: isSubagent ? opts.agentId : undefined, reason, content: text });
+			report({ status: "done", path: record.path, at: record.at });
+			return record;
+		} catch (error) {
+			logError("agent.checkpoint-write", error, { dir: opts.checkpointDir });
+			report({ status: "failed", error: error instanceof Error ? error.message : String(error) });
+			return undefined;
+		}
+	};
+	if (opts.checkpointOnly) {
+		const record = await writeCheckpoint(opts.checkpointReason ?? "idle");
+		if (record && opts.contextState) opts.contextState.savedCheckpoint = record;
+		return;
+	}
+	// One guard per run tree; subagents receive the parent's instance.
+	const quotaGuard = opts.quotaGuard ?? (!isSubagent && (opts.quotaGuardPercent ?? 0) > 0 && !chatOnly
+		? new QuotaGuard({
+			percent: opts.quotaGuardPercent!,
+			fetchLimits: async () => oauthKind ? getOAuthQuotaLimits(oauthKind, signal, pinnedAccountFor(oauthKind) ?? servingAccountFor(oauthKind)) : [],
+		})
+		: undefined);
+
 	const previousContext = [...history].reverse().find((s) => s.kind === "user" && !s.synthetic && s.context);
 	if (enableWorkspaceContext !== false) for (const rule of await scopedInstructionsForPaths([])) instructionFingerprints.add(rule.fingerprint);
 	if (opts.resumeFromCheckpoint && history.length > 0) {
@@ -1191,7 +1430,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	// Calibrate the character estimate from actual provider usage without using
 	// stale occupancy from before compaction to trigger another summary.
 	let promptTokenRatio = Math.max(1, opts.contextState?.promptTokenRatio ?? 1);
-	const cacheExpiredAtStart = Boolean(opts.contextState?.lastPromptAt && Date.now() - opts.contextState.lastPromptAt >= 300_000);
+	const cacheExpiredAtStart = isCacheCold(opts.contextState?.lastPromptAt, opts.contextState?.cacheTtlMs ?? cacheTtlMs(oauthKind));
 	const responseTokens = responseTokenReservation({ model, apiBaseUrl, maxTokens, anthropic, oauthKind, modelParams });
 
 	try {
@@ -1320,6 +1559,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				anthropic: target.summaryAnthropic,
 				oauthKind: target.summaryOAuthKind,
 				oauthAccountId: pinnedAccountFor(target.summaryOAuthKind),
+				oauthPreferAccountId: servingAccountFor(target.summaryOAuthKind),
 				signal,
 				maxRetries: 2,
 				promptCacheKey: `${opts.promptCacheKey ?? shellSessionKey}/summary`,
@@ -1361,6 +1601,117 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			}
 			return consumed;
 		};
+		const endWith = (text: string): string => {
+			pushHistory({ kind: "assistant", text, calls: [] });
+			emit({ type: "text-delta", text });
+			return text;
+		};
+		/**
+		 * Checkpoint at a safe boundary. The parent first lets running subagents
+		 * reach their own boundary, so its checkpoint reflects their final state.
+		 * Callers check the abort signal afterwards.
+		 */
+		const stopAndCheckpoint = async (reason: ContinuationReason, notice: string, options?: { accountId?: string }): Promise<CheckpointRecord | undefined> => {
+			if (!isSubagent && (activeAgents.size || bgPending())) {
+				emit({ type: "shell-notify", message: `${notice}: waiting for subagents to save checkpoints…`, tasks: background.activeTasks() });
+				while (bgPending() && !signal.aborted) await awaitPendingBg();
+				await Promise.allSettled([...activeAgents.values()].map(active => active.promise));
+				if (signal.aborted) return undefined;
+			}
+			emit({ type: "shell-notify", message: `${notice}: saving checkpoint…` });
+			return writeCheckpoint(reason, options);
+		};
+		const unwrittenNote = " The checkpoint could not be written; resuming continues from the saved history.";
+		/**
+		 * Quota guard boundary. A subagent checkpoints and ends its run (its parent
+		 * resumes it later by id). The parent checkpoints, then moves to another
+		 * account when the chat is on Auto and one has quota left; otherwise it
+		 * waits for the reset like a 429. Returns the final text when the run
+		 * should end here.
+		 */
+		const stopForQuotaGuard = async (guard: QuotaGuard, trip: NonNullable<QuotaGuard["tripped"]>): Promise<string | undefined> => {
+			const percent = Math.round(trip.percent * 10) / 10;
+			const record = await stopAndCheckpoint("quota-guard", `Quota guard (${trip.label}: ${percent}% left)`);
+			if (isSubagent) {
+				opts.onQuotaGuardPause?.(record);
+				return endWith(`Paused by the ${guard.percent}% quota rule (${trip.label}: ${percent}% left).${record ? ` Checkpoint: ${record.path}` : unwrittenNote}`);
+			}
+			if (signal.aborted) return undefined;
+			if (record && opts.contextState && oauthKind && autoFirst()) {
+				// A failed lookup falls back to waiting on this account.
+				const next = await findNextAccount(oauthKind, { exclude: servingAccountFor(oauthKind), belowPercent: guard.percent, signal }).catch(() => undefined);
+				if (signal.aborted) return undefined;
+				if (next) {
+					opts.contextState.handoff = { reason: "account-switch", checkpoint: record, servingAccount: next };
+					return endWith(`The ${guard.percent}% quota rule was reached (${trip.label}: ${percent}% left). Work continues on another account, in a new conversation from the checkpoint at ${record.path}.`);
+				}
+			}
+			emit({
+				type: "retry",
+				attempt: 1,
+				max: 1,
+				delayMs: Math.max(0, trip.resetAt - Date.now()),
+				resumeAt: trip.resetAt,
+				error: record
+					? `Checkpoint saved to ${record.path}. After the reset, work continues in a new conversation that starts from it.`
+					: "The checkpoint could not be written; this conversation resumes as-is after the reset.",
+				guard: { percent, threshold: guard.percent, label: trip.label, checkpoint: record?.path },
+			});
+			const waitStartedAt = Date.now();
+			const wake = opts.waitForQuotaReset
+				? await opts.waitForQuotaReset(trip.resetAt, signal)
+				: await waitUntilQuotaResumeAt(trip.resetAt, signal);
+			quotaWaitedMs += Math.max(0, Date.now() - waitStartedAt);
+			guard.disarmed = true;
+			guard.tripped = undefined;
+			if (oauthKind) clearOAuthCooldowns(oauthKind);
+			if (!record || !opts.contextState) {
+				pushSystemNote(`The run paused for the ${guard.percent}% quota rule and resumed after the reset. Continue without repeating completed work; resume paused subagents by id when their work is still needed.`);
+				return undefined;
+			}
+			opts.contextState.handoff = {
+				reason: "quota-guard",
+				checkpoint: record,
+				...(typeof wake === "object" && wake.model ? { model: wake.model } : {}),
+				...(typeof wake === "object" && wake.account !== undefined ? { account: wake.account } : {}),
+			};
+			return endWith(`Paused by the ${guard.percent}% quota rule (${trip.label}: ${percent}% left). Work continues in a new conversation from the checkpoint at ${record.path}.`);
+		};
+		/**
+		 * The serving account failed and another could take over. Checkpoint on the
+		 * failing account first: only it holds the cache, so any other account
+		 * would read the whole history at full price. Returns how to proceed.
+		 */
+		const stopForAccountSwitch = async (error: OAuthAccountSwitchError, kind: OAuthKind): Promise<"retry" | "failover" | { text: string }> => {
+			const hadAgents = activeAgents.size > 0 || bgPending();
+			const resumed = (outcome: "retry" | "failover") => {
+				if (hadAgents) pushSystemNote("Running subagents were stopped to save checkpoints while the account serving this conversation was failing. Resume them by id when their work is still needed.");
+				return outcome;
+			};
+			stopSignal.requested = "account-switch";
+			try {
+				let record = await stopAndCheckpoint("account-switch", "The account serving this conversation stopped responding", { accountId: error.accountId });
+				if (signal.aborted) return "retry";
+				if (!record) {
+					if (!opts.waitForCheckpointDecision) return resumed("failover");
+					const decision = await opts.waitForCheckpointDecision({ tokens: lastPrompt || opts.contextState?.lastPromptTokens || 0, error: error.message }, signal);
+					if (signal.aborted) return "retry";
+					if (decision.action === "retry") {
+						clearOAuthCooldowns(kind);
+						return resumed("retry");
+					}
+					record = decision.record;
+				}
+				if (!record || !opts.contextState) return resumed("failover");
+				const next = await findNextAccount(kind, { exclude: error.accountId, signal }).catch(() => undefined);
+				if (signal.aborted) return "retry";
+				opts.contextState.handoff = { reason: "account-switch", checkpoint: record, ...(next ? { servingAccount: next } : {}) };
+				return { text: endWith(`The account serving this conversation stopped responding. Work continues on another account, in a new conversation from the checkpoint at ${record.path}.`) };
+			} finally {
+				stopSignal.requested = undefined;
+			}
+		};
+
 		let hitStepLimit = false;
 		for (let step = 0; ; step++) {
 			if (budgetExhausted()) {
@@ -1391,6 +1742,37 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				return;
 			}
 			if (budgetExhausted()) continue;
+			if (stopSignal.requested && (isSubagent || stopSignal.requested === "manual")) {
+				const requested = stopSignal.requested;
+				const what = requested === "manual" ? "a manual checkpoint" : "an account switch";
+				const record = await stopAndCheckpoint(requested, requested === "manual" ? "Manual checkpoint" : "Account switch");
+				// Only the run that owns the request clears it; subagents leave it for their siblings.
+				if (!isSubagent) stopSignal.requested = undefined;
+				if (signal.aborted) {
+					emitSettled("cancelled");
+					return;
+				}
+				if (isSubagent) opts.onQuotaGuardPause?.(record, `stopped for ${what}`, requested);
+				else if (record && opts.contextState) opts.contextState.savedCheckpoint = record;
+				finalText = endWith(isSubagent
+					? `Stopped for ${what}.${record ? ` Checkpoint: ${record.path}` : unwrittenNote}`
+					: `Stopped by a manual checkpoint.${record ? ` Checkpoint: ${record.path}` : " The checkpoint could not be written; the conversation continues from the saved history."}`);
+				break;
+			}
+			if (quotaGuard && !quotaGuard.disarmed) {
+				quotaGuard.poke();
+				if (quotaGuard.tripped) {
+					const stopText = await stopForQuotaGuard(quotaGuard, quotaGuard.tripped);
+					if (signal.aborted) {
+						emitSettled("cancelled");
+						return;
+					}
+					if (stopText !== undefined) {
+						finalText = stopText;
+						break;
+					}
+				}
+			}
 
 			// Any background subagents that finished while the model was busy? Report
 			// them now so it never reasons about "still running" work that's done.
@@ -1440,7 +1822,9 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			let thinking = "";
 			let responsesReasoning: ResponsesReasoning | undefined;
 			let chatReasoning: ChatReasoning | undefined;
+			let anthropicThinking: AnthropicThinking | undefined;
 			let finishReason = "";
+			let switchStopText: string | undefined;
 			const resumedPendingStep = step === 0 && pendingResumeCalls.length > 0;
 			if (resumedPendingStep) {
 				calls.push(...pendingResumeCalls.splice(0));
@@ -1468,6 +1852,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			economizeHistory(history);
 			let modelHistory = history;
 			let contextReduced = false;
+			let summarized = false;
 			const coldCachePressure = step === 0 && cacheExpiredAtStart && limitedContext
 				&& stepsTokens(modelHistory) + overheadTokens > fittingBudget * 0.5;
 			if (limitedContext && (stepsTokens(modelHistory) + overheadTokens > fittingBudget || coldCachePressure)) {
@@ -1547,6 +1932,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						});
 						modelHistory = history;
 						contextReduced = true;
+						summarized = true;
 						emit({ type: "compaction", status: "done", summary, model: summaryTarget.summaryBareModel, thinkingLevel: summaryTarget.summaryThinkingLevel });
 						// The summary is already applied; a hook failure must not report it as failed.
 						try { await onHook?.("postCompact", { summary }, undefined, signal); } catch (error) { logError("agent.postCompact", error); }
@@ -1569,7 +1955,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				// fitting. Later turns and restored chats append to it instead of bringing
 				// back full originals that would immediately need rewriting again.
 				history.splice(0, history.length, ...fitted);
-				if (opts.contextState) saveContext(persistedHistory, history, opts.contextState);
+				if (opts.contextState) saveContext(persistedHistory, history, opts.contextState, summarized);
 			}
 			const messages = buildMessages(system, fitted);
 			const requestTokenEstimate = stepsTokens(fitted) + overheadTokens;
@@ -1583,7 +1969,11 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			let streamCompleted = false;
 			try {
 				let quotaWoke = false;
+				let allowFailover = false;
 				for (let quotaAttempt = 1; ; quotaAttempt++) {
+					// Stop before a silent move to another account once the history is large enough that resending it uncached matters.
+					const noFailover = !allowFailover && !isSubagent && !!opts.accountSwitchCheckpoints && !!opts.checkpointDir && autoFirst()
+						&& (lastPrompt || opts.contextState?.lastPromptTokens || 0) >= IDLE_CHECKPOINT_MIN_TOKENS;
 					try {
 						for await (const ev of streamChat({
 							apiBaseUrl,
@@ -1599,6 +1989,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 							anthropic,
 							oauthKind,
 							oauthAccountId: pinnedAccountFor(oauthKind),
+							oauthPreferAccountId: servingAccountFor(oauthKind),
+							...(noFailover ? { oauthNoFailover: true } : {}),
 							signal,
 							onRetry: (attempt, max, delayMs, error) => emit({ type: "retry", attempt, max, delayMs, error }),
 						})) {
@@ -1619,6 +2011,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 								responsesReasoning = ev.reasoning;
 							} else if (ev.type === "chat-reasoning") {
 								chatReasoning = ev.reasoning;
+							} else if (ev.type === "anthropic-thinking") {
+								anthropicThinking = ev.thinking;
 							} else if (ev.type === "tool-call-start") {
 								// Surface the tool card the moment the model commits to a call.
 								// No startedAt yet — countdown begins when execute actually starts.
@@ -1642,11 +2036,24 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 								calls.push({ ...ev.call, name: resolveToolName(ev.call.name, [...Object.keys(TOOLS), ...mcpSchemas.map(s => s.function.name)]) });
 							} else if (ev.type === "usage") {
 								lastPrompt = ev.promptTokensTotal ?? ev.promptTokens ?? lastPrompt;
+								const served = ev.accountId ?? pinnedAccountFor(oauthKind);
+								if (served) {
+									servingAccount = served;
+									if (isSubagent) opts.onServingAccount?.(served);
+									else if (opts.contextState) {
+										opts.contextState.servingAccount = served;
+										// `persistedHistory` is the lossless transcript; its length marks what this account has cached.
+										opts.contextState.accountCache = { ...opts.contextState.accountCache, [served]: { at: Date.now(), ttlMs: cacheTtlMs(oauthKind), steps: persistedHistory.length, tokens: lastPrompt } };
+									}
+								}
+								if (lastPrompt && isSubagent) opts.onPromptCache?.({ at: Date.now(), tokens: lastPrompt, ttlMs: cacheTtlMs(oauthKind) });
 								if (lastPrompt && requestTokenEstimate > 0) {
 									promptTokenRatio = Math.max(1, lastPrompt / requestTokenEstimate);
 									if (opts.contextState) {
 										opts.contextState.promptTokenRatio = promptTokenRatio;
 										opts.contextState.lastPromptAt = Date.now();
+										opts.contextState.lastPromptTokens = lastPrompt;
+										opts.contextState.cacheTtlMs = cacheTtlMs(oauthKind);
 									}
 								}
 								lastCompletion = ev.completionTokensTotal ?? ev.completionTokens ?? lastCompletion;
@@ -1687,6 +2094,18 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						}
 						const status = (err as { status?: number } | undefined)?.status ?? (err instanceof Error && /\b429\b/.test(err.message) ? 429 : undefined);
 						const progressed = Boolean(assistantText || thinking || calls.length || callIdByIndex.size);
+						if (err instanceof OAuthAccountSwitchError && oauthKind && !progressed && !signal.aborted) {
+							const outcome = await stopForAccountSwitch(err, oauthKind);
+							if (signal.aborted) throw err;
+							if (typeof outcome === "object") {
+								switchStopText = outcome.text;
+								break;
+							}
+							// "failover" leaves the cooldown in place, so the repeat moves on as it did before.
+							if (outcome === "failover") allowFailover = true;
+							quotaAttempt--;
+							continue;
+						}
 						if (signal.aborted || progressed || status !== 429 || quotaAttempt > MAX_QUOTA_RETRIES) {
 							throw err;
 						}
@@ -1736,9 +2155,16 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						...(thinking ? { thinking } : {}),
 						...(responsesReasoning ? { responsesReasoning } : {}),
 						...(chatReasoning ? { chatReasoning } : {}),
+						// Saved only from a completed response; the next request replays it
+						// verbatim so the model keeps its reasoning across tool calls.
+						...(anthropicThinking && streamCompleted ? { anthropicThinking } : {}),
 					});
 				}
 			}
+			}
+			if (switchStopText !== undefined) {
+				finalText = switchStopText;
+				break;
 			}
 
 			if (!calls.length) {

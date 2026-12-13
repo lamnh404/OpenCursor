@@ -374,6 +374,10 @@ export interface FeatureConfig {
 	toolTimeoutsSec: Record<string, number>;
 	/** Automatically continue when the step limit is reached. */
 	autoContinue: boolean;
+	/** Stop, checkpoint and wait when a subscription quota window has this much left (%; 0 = off). */
+	quotaGuardPercent: number;
+	/** Write a checkpoint before an idle conversation's prompt cache expires; continue from it when cold. */
+	coldStartCheckpoints: boolean;
 	/** Play a sound when the agent finishes responding. */
 	completionSound: boolean;
 	/** Allow the agent to use the WebSearch tool. */
@@ -434,6 +438,8 @@ const DEFAULTS: FeatureConfig = {
 	maxAgentSteps: 50,
 	toolTimeoutsSec: {},
 	autoContinue: false,
+	quotaGuardPercent: 2,
+	coldStartCheckpoints: true,
 	completionSound: false,
 	webSearchEnabled: true,
 	webFetchEnabled: true,

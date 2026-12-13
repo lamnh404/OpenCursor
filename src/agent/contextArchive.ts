@@ -12,8 +12,6 @@ import type { Step, ToolCall } from "./types";
 
 const ARCHIVE_THRESHOLD = 8000;
 const PREVIEW_CHARS = 4000;
-const OLDER_TURN_ARCHIVE_THRESHOLD = 3500;
-const OLDER_TURN_PREVIEW_CHARS = 1800;
 const READ_BODY_CHARS = 5400;
 const READ_LINES = 120;
 
@@ -172,30 +170,35 @@ export class ContextArchive {
           };
         }
       }
-      const olderTurn = lastUserIdx > 0 && idx < lastUserIdx;
-      const threshold = olderTurn ? OLDER_TURN_ARCHIVE_THRESHOLD : ARCHIVE_THRESHOLD;
-      if (step.kind === "tool-result" && step.name !== "ReadContext" && step.output.length > threshold) {
-        // Outputs > ARCHIVE_THRESHOLD keep PREVIEW_CHARS across all turns so an
-        // already-archived turn's prefix never changes on follow-up turns.
-        const previewBudget = step.output.length > ARCHIVE_THRESHOLD ? PREVIEW_CHARS : OLDER_TURN_PREVIEW_CHARS;
+      // The decision depends only on the output itself, never on how many user
+      // turns followed it, and an abbreviated output stays under the threshold.
+      // A result is therefore shortened at most once, and the prefix sent on
+      // later turns stays byte-identical: rewriting it would miss the prompt
+      // cache and invalidate every signed thinking block after it.
+      if (step.kind === "tool-result" && step.name !== "ReadContext" && step.output.length > ARCHIVE_THRESHOLD) {
         const id = this.store(step.output, `${step.name} result (${step.callId})`);
         const marker = `\n\n[Large output abbreviated; full ${step.output.length} characters archived. Use ReadContext {"id":"${id}"} with line ranges or pattern to retrieve omitted content.]\n\n`;
-        const available = previewBudget - marker.length;
+        const available = PREVIEW_CHARS - marker.length;
         const head = Math.ceil(available * 0.6);
         const tail = available - head;
         return { ...step, output: `${step.output.slice(0, head)}${marker}${step.output.slice(-tail)}` };
       }
       if (step.kind !== "assistant") return step;
+      const olderTurn = lastUserIdx > 0 && idx < lastUserIdx;
       let chatReasoning = step.chatReasoning;
       if (olderTurn && chatReasoning && chatReasoning.content.length > ARCHIVE_THRESHOLD) {
         this.store(chatReasoning.content, `assistant reasoning (${idx})`);
         chatReasoning = undefined;
       }
+      const calls = step.calls.map((call) => completed.get(call.id)?.has(call.name) ? this.prepareCall(call) : call);
+      const callsChanged = calls.some((call, i) => call !== step.calls[i]);
       return {
         ...step,
         thinking: undefined,
         chatReasoning,
-        calls: step.calls.map((call) => completed.get(call.id)?.has(call.name) ? this.prepareCall(call) : call),
+        // Signed thinking cannot accompany tool calls whose input was rewritten.
+        anthropicThinking: callsChanged ? undefined : step.anthropicThinking,
+        calls,
       };
     });
   }
