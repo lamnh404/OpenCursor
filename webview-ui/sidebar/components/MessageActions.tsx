@@ -17,6 +17,7 @@ export interface MessageActionsProps {
   onEdit?: () => void;
   onRetry?: () => void;
   onRevert?: () => void;
+  onFork?: () => void;
   disabled?: boolean;
 }
 
@@ -53,7 +54,7 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function MessageActions({ variant, text, onEdit, onRetry, onRevert, disabled = false }: MessageActionsProps) {
+export function MessageActions({ variant, text, onEdit, onRetry, onRevert, onFork, disabled = false }: MessageActionsProps) {
   const [copyState, setCopyState] = React.useState<"idle" | "pending" | "copied" | "failed">("idle");
   const mounted = React.useRef(true);
   const copying = React.useRef(false);
@@ -89,6 +90,7 @@ export function MessageActions({ variant, text, onEdit, onRetry, onRevert, disab
     {onEdit && <button type="button" className="message-action" aria-label="Edit message" title="Edit message" disabled={disabled} onClick={onEdit}><Icon name="edit" size={16} /></button>}
     {onRetry && <button type="button" className="message-action" aria-label={retryLabel} title={retryLabel} disabled={disabled} onClick={onRetry}><Icon name="reset" size={16} /></button>}
     {onRevert && <button type="button" className="message-action" aria-label="Revert to this message" title="Revert to this message" disabled={disabled} onClick={onRevert}><Icon name="history" size={16} /></button>}
+    {onFork && <button type="button" className="message-action" aria-label="Fork from here" title="Fork to a new conversation from here" disabled={disabled} onClick={onFork}><Icon name="fork" size={16} /></button>}
     <span className="message-actions-status" role="status" aria-live="polite" aria-atomic="true">{copyState === "copied" ? "Message copied" : copyState === "failed" ? "Could not copy the message. Try again." : ""}</span>
   </div>;
 }

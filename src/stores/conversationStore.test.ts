@@ -90,6 +90,23 @@ it("forks a stable snapshot without inheriting active goals or queued side effec
   expect(store.list({ archived: true, query: "Source request" }).map((c) => c.id)).toEqual([original.id]);
 });
 
+it("forks from an earlier point with the history it is given", async () => {
+  const store = new ConversationStore({ workspaceState: storage(), globalState: storage() } as any);
+  const original = await store.create();
+  await store.update(original.id, { title: "Two asks", usedTokens: 900,
+    turns: [{ role: "user", text: "First" }, { role: "user", text: "Second" }],
+    steps: [{ kind: "user", text: "First" }, { kind: "user", text: "Second" }],
+    contextState: { lastPromptTokens: 900 } });
+  const snapshot = { turns: [{ role: "user" as const, text: "First" }], steps: [{ kind: "user" as const, text: "First" }], contextState: undefined, usedTokens: undefined };
+  const fork = await store.fork(original.id, snapshot);
+  expect(fork).toMatchObject({ title: "Two asks (fork)", forkedFrom: original.id, turns: snapshot.turns, steps: snapshot.steps });
+  expect(fork.contextState).toBeUndefined();
+  expect(fork.usedTokens).toBeUndefined();
+  snapshot.turns.push({ role: "user", text: "mutated" });
+  expect(store.get(fork.id)?.turns).toHaveLength(1);
+  expect(store.get(original.id)?.turns).toHaveLength(2);
+});
+
 it("retains unknown running requests as interrupted instead of replaying them after restart", async () => {
   const store = new ConversationStore({ workspaceState: storage(), globalState: storage() } as any);
   const conversation = await store.create();

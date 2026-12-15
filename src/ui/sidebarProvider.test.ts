@@ -494,6 +494,39 @@ describe("live model availability in the sidebar", () => {
   });
 });
 
+describe("forking from a response", () => {
+  const conversation = {
+    turns: [
+      { role: "user", text: "First" }, { role: "assistant", blocks: [] }, { role: "assistant", blocks: [] },
+      { role: "user", text: "Second" }, { role: "assistant", blocks: [] },
+    ],
+    steps: [
+      { kind: "user", text: "First" }, { kind: "assistant", text: "a", calls: [] }, { kind: "assistant", text: "b", calls: [] },
+      { kind: "user", text: "Second" }, { kind: "assistant", text: "c", calls: [] },
+    ],
+  } as any;
+
+  it("keeps the whole response the button sits under and nothing after it", async () => {
+    const { host, store, a } = await fixture();
+    await store.update(a.id, { ...conversation, usedTokens: 500, contextState: { lastPromptTokens: 500, savedCheckpoint: { path: "/cp.md", at: 1, reason: "manual" } } as any });
+    const fork = await store.fork(a.id, host._forkSnapshot(a.id, 2));
+    expect(fork.turns).toEqual(conversation.turns.slice(0, 3));
+    expect(fork.steps).toEqual(conversation.steps.slice(0, 3));
+    expect(fork.contextState).toBeUndefined();
+    expect(fork.usedTokens).toBeUndefined();
+    expect(store.get(a.id)?.turns).toHaveLength(5);
+  });
+
+  it("copies everything when forking from the last response or an invalid index", async () => {
+    const { host, store, a } = await fixture();
+    await store.update(a.id, conversation);
+    expect(host._forkSnapshot(a.id, 4)).toBeUndefined();
+    expect(host._forkSnapshot(a.id, 99)).toBeUndefined();
+    expect(host._forkSnapshot(a.id, "1")).toBeUndefined();
+    expect(host._forkSnapshot(a.id, 1)?.turns).toHaveLength(3);
+  });
+});
+
 describe("durable host-owned follow-up queue", () => {
   it("passes the selected conversation scope into native diff review", async () => {
     const { host, b } = await fixture();

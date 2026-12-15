@@ -185,7 +185,7 @@ export type OutMessage =
   | { type: "updateChatWorkspace"; state: Partial<ChatWorkspaceState> }
   | { type: "queueAction"; convId: string; id: string; action: "remove" | "run" | "resume429" | "steer" | "up" | "down" | "edit"; model?: string; account?: string }
   | { type: "steerMessage"; convId: string; text: string }
-  | { type: "forkConversation"; id: string }
+  | { type: "forkConversation"; id: string; atIndex?: number }
   | { type: "copyConversationId"; id: string }
   | { type: "archiveConversation"; id: string; archived: boolean }
   | { type: "searchConversations"; query: string; archived: boolean; requestId: number }

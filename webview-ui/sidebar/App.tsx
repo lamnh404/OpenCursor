@@ -437,6 +437,7 @@ interface PreviousActions {
   onResend: (convId: string, index: number, turn: UserTurn) => void;
   onRevert: (convId: string, index: number, turn: UserTurn) => void;
   onRetry: (convId: string, index: number) => void;
+  onFork: (convId: string, index: number) => void;
   renderEditor: (convId: string, index: number, turn: UserTurn) => React.ReactNode;
   onPreviewImage: (images: Attachment[], id: string) => void;
 }
@@ -460,7 +461,8 @@ function PreviousTranscript({ previous, actions }: { previous: PreviousConversat
           ) : (
             <AssistantMessage key={index} turn={turn} index={index} isRunning={actions.isRunning} running={false}
               approvals={NO_CALL_APPROVALS} taskApprovals={NO_TASK_APPROVALS}
-              onRetry={group[0].turn.role === "user" ? () => actions.onRetry(conv.id, index) : undefined} />
+              onRetry={group[0].turn.role === "user" ? () => actions.onRetry(conv.id, index) : undefined}
+              onFork={index === group[group.length - 1].index ? () => actions.onFork(conv.id, index) : undefined} />
           ))}
         </div>
       )))}
@@ -525,11 +527,12 @@ const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, on
 });
 
 /** An assistant response with its actions; memoized like {@link UserMessage}. */
-const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isRunning, running, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals, onRetry }: {
+const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isRunning, running, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals, onRetry, onFork }: {
   turn: AssistantTurn; index: number; isRunning: boolean; running: boolean; phase?: string; waitingTasks?: WaitingTask[];
   onImplement?: (path: string) => void; onOpenSubagent?: (callId: string) => void;
   approvals: Record<string, ApprovalRequestInfo>; taskApprovals: Record<string, ApprovalRequestInfo[]>;
   onRetry?: (index: number) => void;
+  onFork?: (index: number) => void;
 }) {
   return (
     <div className="msg assistant message-shell" data-turn-index={index}>
@@ -541,7 +544,8 @@ const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isR
           onImplement={onImplement} onOpenSubagent={onOpenSubagent} approvals={approvals} taskApprovals={taskApprovals} />
       </div>
       <MessageActions variant="assistant" text={responseText(turn.blocks)} disabled={isRunning}
-        onRetry={onRetry ? () => onRetry(index) : undefined} />
+        onRetry={onRetry ? () => onRetry(index) : undefined}
+        onFork={onFork ? () => onFork(index) : undefined} />
     </div>
   );
 });
@@ -2447,6 +2451,8 @@ export function App() {
     }
   });
 
+  const onPreviousFork = useStableCallback((convId: string, index: number) => post({ type: "forkConversation", id: convId, atIndex: index }));
+
   const retryResponse = (index: number) => {
     for (let preceding = index - 1; preceding >= 0; preceding--) {
       const turn = turns[preceding];
@@ -2572,6 +2578,9 @@ export function App() {
   const onUserResend = useStableCallback((index: number, turn: UserTurn) => requestEditSubmit(index, turn.text, turn.attachments ?? []));
   const onUserRevert = useStableCallback((index: number, turn: UserTurn) => requestRevert(index, turn));
   const onRetryResponse = useStableCallback((index: number) => retryResponse(index));
+  const onForkResponse = useStableCallback((index: number) => {
+    if (activeIdRef.current) post({ type: "forkConversation", id: activeIdRef.current, atIndex: index });
+  });
   const onPreviewImage = React.useCallback((images: Attachment[], id: string) => setImagePreview({ images, activeId: id }), []);
 
   // Stable handlers for the memoized bottom composer (always the latest closure).
@@ -2811,6 +2820,7 @@ export function App() {
           {previous && <PreviousTranscript previous={previous} actions={{
             isRunning, editing: previousEditing ?? undefined, onPreviewImage,
             onEdit: onPreviousEdit, onResend: onPreviousResend, onRevert: onPreviousRevert, onRetry: onPreviousRetry,
+            onFork: onPreviousFork,
             renderEditor: (convId, index, turn) => renderEditComposer(`prev-edit-${convId}-${index}`, turn,
               (text, attachments) => askPrevious(convId, index, text, attachments), () => setPreviousEditing(null)),
           }} />}
@@ -2835,7 +2845,8 @@ export function App() {
                     phase={isRunning && turn === turns[turns.length - 1] && !status.error ? status.text : undefined}
                     waitingTasks={isRunning && turn === turns[turns.length - 1] && !status.error ? status.tasks : undefined}
                     onImplement={onImplement} onOpenSubagent={onOpenSubagent} approvals={approvalsByCall} taskApprovals={approvalsByTask}
-                    onRetry={group[0].turn.role === "user" ? onRetryResponse : undefined} />
+                    onRetry={group[0].turn.role === "user" ? onRetryResponse : undefined}
+                    onFork={index === group[group.length - 1].index ? onForkResponse : undefined} />
                 )
               )}
 

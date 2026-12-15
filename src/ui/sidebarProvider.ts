@@ -22,7 +22,7 @@ import { providerApiKeyPool, type ApiKeyPool } from "../agent/provider/apiKeyPoo
 import { OAUTH_KINDS, isOAuthProviderKind } from "../shared/oauthProviders";
 import { PROVIDER_PRESETS } from "../shared/providerCatalog";
 import { renderWebviewHtml, webviewResourceRoots } from "./webviewHtml";
-import { ConversationStore, capRunEvents, titleFromText } from "../stores/conversationStore";
+import { ConversationStore, capRunEvents, titleFromText, type Conversation } from "../stores/conversationStore";
 import { applyModelOutputEdit, type ModelOutputEdit } from "./sidebar/modelOutputEdit";
 import * as os from "node:os";
 import { FeatureStore, MODEL_CATALOG, kindMatches, optionsToParams, parseContextLabel, providerEnabled, type ModelDef, type ModelOption, type ProviderConfig } from "../stores/featureStore";
@@ -654,7 +654,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         case "forkConversation": {
           const live = this._sessions.get(data.id);
           if (live) throw new Error("Wait for the active run to finish before forking its conversation.");
-          const fork = await this._store.fork(data.id);
+          const fork = await this._store.fork(data.id, this._forkSnapshot(data.id, data.atIndex));
           await this._selectConversation(fork.id);
           break;
         }
@@ -1424,6 +1424,21 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       }
     }
     return { turns, steps: conv.steps.slice(0, cut) };
+  }
+
+  /**
+   * History for a fork that ends with the response at `turnIndex`, or undefined
+   * to fork everything. The cut lands on the next user message so the fork keeps
+   * the whole response even when it spans several assistant turns.
+   */
+  private _forkSnapshot(convId: string, turnIndex: unknown): Pick<Conversation, "turns" | "steps" | "contextState" | "usedTokens"> | undefined {
+    const conv = this._store.get(convId);
+    if (!conv || typeof turnIndex !== "number" || !Number.isInteger(turnIndex) || turnIndex < 0 || turnIndex >= conv.turns.length) return undefined;
+    const next = conv.turns.findIndex((turn, index) => index > turnIndex && turn.role === "user");
+    if (next === -1) return undefined;
+    const { turns, steps } = this._truncated(conv, next);
+    // Collaborators, checkpoints and cache timing belong to the original; only still-valid compactions carry over.
+    return { turns, steps, contextState: truncateContext(steps, conv.contextState), usedTokens: undefined };
   }
 
   private async _truncateConversation(convId: string, turnIndex: number) {

@@ -93,19 +93,22 @@ it("reports a failed copy without a false success and allows another attempt", a
 });
 
 it("exposes optional actions with distinct labels and prevents disabled mutations", async () => {
-  const onEdit = vi.fn(), onRetry = vi.fn(), onRevert = vi.fn();
-  render({ onEdit, onRetry, onRevert, disabled: true });
-  for (const label of ["Edit message", "Resend message", "Revert to this message"]) act(() => button(label).click());
+  const onEdit = vi.fn(), onRetry = vi.fn(), onRevert = vi.fn(), onFork = vi.fn();
+  const labels = ["Edit message", "Resend message", "Revert to this message", "Fork from here"];
+  render({ onEdit, onRetry, onRevert, onFork, disabled: true });
+  for (const label of labels) act(() => button(label).click());
   expect(onEdit).not.toHaveBeenCalled();
   expect(onRetry).not.toHaveBeenCalled();
   expect(onRevert).not.toHaveBeenCalled();
+  expect(onFork).not.toHaveBeenCalled();
   await act(async () => button("Copy message").click());
   expect(writeText).toHaveBeenCalledTimes(1);
-  render({ onEdit, onRetry, onRevert });
-  for (const label of ["Edit message", "Resend message", "Revert to this message"]) act(() => button(label).click());
+  render({ onEdit, onRetry, onRevert, onFork });
+  for (const label of labels) act(() => button(label).click());
   expect(onEdit).toHaveBeenCalledTimes(1);
   expect(onRetry).toHaveBeenCalledTimes(1);
   expect(onRevert).toHaveBeenCalledTimes(1);
+  expect(onFork).toHaveBeenCalledTimes(1);
 });
 
 it("labels assistant retries separately and disables copying messages without text", () => {
