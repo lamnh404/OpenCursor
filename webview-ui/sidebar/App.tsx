@@ -380,11 +380,17 @@ function ResumeDivider({ block }: { block: AssistantBlock & { kind: "resume" } }
   );
 }
 
+/** Conversation whose own checkpoint boxes can be turned off; absent for earlier, read-only transcripts. */
+const CheckpointOwnerContext = React.createContext<string | undefined>(undefined);
+
 /** A continuation checkpoint for this conversation: being written, written, or failed. */
 function CheckpointBox({ block }: { block: AssistantBlock & { kind: "checkpoint" } }) {
-  const label = block.status === "running" ? "Creating checkpoint…" : block.status === "done" ? "Checkpoint created" : "Checkpoint failed";
+  const owner = React.useContext(CheckpointOwnerContext);
+  const disabled = block.status === "done" && !!block.disabled;
+  const label = block.status === "running" ? "Creating checkpoint…" : block.status === "failed" ? "Checkpoint failed" : disabled ? "Checkpoint disabled" : "Checkpoint created";
+  const toggle = owner && block.path ? () => post({ type: "setCheckpointDisabled", convId: owner, path: block.path!, disabled: !disabled }) : undefined;
   return (
-    <div className={`checkpoint-box${block.status === "failed" ? " failed" : ""}`} role="status">
+    <div className={`checkpoint-box${block.status === "failed" ? " failed" : ""}${disabled ? " disabled" : ""}`} role="status">
       <div className="checkpoint-box-label">
         <Icon name={block.status === "failed" ? "shieldWarning" : "history"} size={14} />
         <strong>{label}</strong>
@@ -394,6 +400,10 @@ function CheckpointBox({ block }: { block: AssistantBlock & { kind: "checkpoint"
         <div className="checkpoint-box-sub">
           {block.at !== undefined && <span>{new Date(block.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
           {block.path && <button type="button" className="link-btn" title={block.path} onClick={() => post({ type: "openCheckpoint", path: block.path! })}>Open checkpoint</button>}
+          {toggle && <button type="button" className="link-btn" onClick={toggle}
+            title={disabled ? "Let the conversation continue from this checkpoint again" : "Do not continue the conversation from this checkpoint"}>
+            {disabled ? "Enable" : "Disable"}
+          </button>}
         </div>
       )}
       {block.status === "failed" && block.error && <div className="checkpoint-box-sub">{block.error}</div>}
@@ -1184,9 +1194,16 @@ const ACTION_LABEL: Record<ApprovalRequestInfo["actionType"], string> = {
 /** In-chat approval prompt rendered on the tool/action card. Approve has a
  *  dropdown mirroring the Behavior settings for this action type (options
  *  update the global policy too). The agent stays blocked until resolved. */
-const CHECKPOINT_PROMPT_COPY: Record<CheckpointPrompt["kind"], { text: (tokens: string) => string; checkpoint?: string; send?: string; retry?: string }> = {
+const CHECKPOINT_PROMPT_COPY: Record<CheckpointPrompt["kind"], { text: (tokens: string, prompt: CheckpointPrompt) => string; checkpoint?: string; send?: string; retry?: string }> = {
   "cold-send": { text: (n) => `The prompt cache for this conversation has expired and no checkpoint exists. Sending now reads about ${n} tokens at full price.`, checkpoint: "Create checkpoint and continue", send: "Send without checkpoint" },
-  manual: { text: (n) => `The prompt cache has expired. Writing a checkpoint now reads about ${n} tokens at full price.`, checkpoint: "Create checkpoint" },
+  manual: {
+    text: (n, prompt) => prompt.running
+      ? `Create a checkpoint? The run stops after the current step, then the picked model writes a summary of about ${n} tokens of history.`
+      : prompt.warm
+        ? `Create a checkpoint? The picked model writes a summary of about ${n} tokens of history. The cache is still warm on the current model and account.`
+        : `The prompt cache has expired. Writing a checkpoint now reads about ${n} tokens at full price.`,
+    checkpoint: "Create checkpoint",
+  },
   "forced-switch": { text: () => "This account stopped responding and could not write a checkpoint. Pick a model and account to write it; that model reads the whole history uncached. The conversation continues on its own model.", checkpoint: "Create checkpoint and continue", retry: "Retry this account" },
   "switch-failed": { text: () => "The checkpoint could not be written.", send: "Send anyway" },
 };
@@ -1210,7 +1227,7 @@ function CheckpointDecisionCard({ convId, prompt }: { convId: string; prompt: Ch
     <div className="error-card retrying quota-wait checkpoint-decision" role="group" aria-label="Checkpoint decision">
       <div className="quota-wait-main">
         <Icon name="clock" size={12} className="error-spark" />
-        <span>{copy.text(prompt.tokens.toLocaleString("en-US"))}</span>
+        <span>{copy.text(prompt.tokens.toLocaleString("en-US"), prompt)}</span>
       </div>
       {prompt.error && <span className="error-detail">{prompt.error}</span>}
       <div className="quota-wait-main">
@@ -2591,7 +2608,7 @@ export function App() {
   const composerOnCreateCheckpoint = useStableCallback(() => post({ type: "createCheckpoint", convId: activeId }));
 
   return (
-    <ModelPickerContext.Provider value={{ models, modelList, selectedModel, oauthAccounts, oauthAccountId }}>
+    <ModelPickerContext.Provider value={{ models, modelList, selectedModel, oauthAccounts, oauthAccountId, onSaveModelOptions: composerOnSaveModelOptions, onResetModelOptions: composerOnResetModelOptions }}>
     <div className={"app" + (uiPrefs.chatTextSize !== "default" ? ` text-${uiPrefs.chatTextSize}` : "")}>
       <div className="chat-header">
         <div
@@ -2798,6 +2815,7 @@ export function App() {
               (text, attachments) => askPrevious(convId, index, text, attachments), () => setPreviousEditing(null)),
           }} />}
           {/* Keep each user message and its assistant response in one scroll group. */}
+          <CheckpointOwnerContext.Provider value={activeId ?? undefined}>
           {groupTurns(turns).map((group, gi, all) => (
             // Pin-to-top space only on the last group when it isn't the first one.
             <div className="chat-turn-group" key={gi} ref={gi === all.length - 1 && all.length > 1 ? lastGroupRef : undefined}>
@@ -2823,6 +2841,7 @@ export function App() {
 
             </div>
           ))}
+          </CheckpointOwnerContext.Provider>
           {activeId && subagentCheckpoints[activeId] && <SubagentCheckpointBox convId={activeId} prompts={subagentCheckpoints[activeId]} />}
           {activeId && checkpointPrompts[activeId] && <CheckpointDecisionCard convId={activeId} prompt={checkpointPrompts[activeId]} />}
           </>

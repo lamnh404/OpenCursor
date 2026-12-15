@@ -231,6 +231,7 @@ export type OutMessage =
   | { type: "openFile"; path: string; startLine?: number; endLine?: number }
   | { type: "openCheckpoint"; path: string }
   | { type: "createCheckpoint"; convId?: string }
+  | { type: "setCheckpointDisabled"; convId: string; path: string; disabled: boolean }
   | { type: "checkpointDecision"; convId: string; choice: "checkpoint" | "send" | "retry" | "cancel"; model?: string; account?: string }
   | { type: "subagentCheckpointDecision"; convId: string; id: string; choice: "checkpoint" | "skip" | "cancel"; model?: string; account?: string }
   | { type: "openMention"; kind: MentionKind; path: string }

@@ -1493,13 +1493,15 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		 * reach their own boundary, so its checkpoint reflects their final state.
 		 * Callers check the abort signal afterwards.
 		 */
+		const waitForSubagentsToStop = async (notice: string): Promise<void> => {
+			if (isSubagent || (!activeAgents.size && !bgPending())) return;
+			emit({ type: "shell-notify", message: `${notice}: waiting for subagents to save checkpoints…`, tasks: background.activeTasks() });
+			while (bgPending() && !signal.aborted) await awaitPendingBg();
+			await Promise.allSettled([...activeAgents.values()].map(active => active.promise));
+		};
 		const stopAndCheckpoint = async (reason: ContinuationReason, notice: string, options?: { accountId?: string }): Promise<CheckpointRecord | undefined> => {
-			if (!isSubagent && (activeAgents.size || bgPending())) {
-				emit({ type: "shell-notify", message: `${notice}: waiting for subagents to save checkpoints…`, tasks: background.activeTasks() });
-				while (bgPending() && !signal.aborted) await awaitPendingBg();
-				await Promise.allSettled([...activeAgents.values()].map(active => active.promise));
-				if (signal.aborted) return undefined;
-			}
+			await waitForSubagentsToStop(notice);
+			if (signal.aborted) return undefined;
 			emit({ type: "shell-notify", message: `${notice}: saving checkpoint…` });
 			return writeCheckpoint(reason, options);
 		};
@@ -1627,12 +1629,18 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			if (stopSignal.requested && (isSubagent || stopSignal.requested === "manual")) {
 				const requested = stopSignal.requested;
 				const what = requested === "manual" ? "a manual checkpoint" : "an account switch";
-				const record = await stopAndCheckpoint(requested, requested === "manual" ? "Manual checkpoint" : "Account switch");
+				const notice = requested === "manual" ? "Manual checkpoint" : "Account switch";
+				const hostWrites = !isSubagent && requested === "manual" && stopSignal.hostWrites === true;
+				const record = hostWrites ? (await waitForSubagentsToStop(notice), undefined) : await stopAndCheckpoint(requested, notice);
 				// Only the run that owns the request clears it; subagents leave it for their siblings.
-				if (!isSubagent) stopSignal.requested = undefined;
+				if (!isSubagent) { stopSignal.requested = undefined; stopSignal.hostWrites = undefined; }
 				if (signal.aborted) {
 					emitSettled("cancelled");
 					return;
+				}
+				if (hostWrites) {
+					finalText = endWith("Stopped for a manual checkpoint.");
+					break;
 				}
 				if (isSubagent) opts.onQuotaGuardPause?.(record, `stopped for ${what}`, requested);
 				else if (record && opts.contextState) opts.contextState.savedCheckpoint = record;

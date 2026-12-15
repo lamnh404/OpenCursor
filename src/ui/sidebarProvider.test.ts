@@ -942,22 +942,56 @@ describe("manual checkpoints and continuations on another account", () => {
   };
   const continued = (store: ConversationStore, from: string) => store.listMetadata().find(c => c.continuedFrom === from)!;
 
-  it("requests a manual stop on a running conversation instead of writing a second checkpoint", async () => {
+  const prompts = (host: any) => host._view.webview.postMessage.mock.calls.map(([message]: any[]) => message).filter((message: any) => message.type === "checkpointPrompt");
+
+  it("asks before stopping a running conversation, then stops it for the host to write with the picked writer", async () => {
     const { host, a } = await fixture();
-    const s = session(); host._sessions.set(a.id, s);
+    const s = session(); s.history = [{ kind: "user", text: "go" }] as any; host._sessions.set(a.id, s);
     await host.createCheckpoint(a.id);
     await host.createCheckpoint(a.id);
-    expect(s.stopSignal).toEqual({ requested: "manual" });
+    expect(prompts(host)).toHaveLength(1);
+    expect(prompts(host)[0].prompt).toMatchObject({ kind: "manual", running: true, warm: true });
+    expect(s.stopSignal).toEqual({});
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint", model: "api::other", account: "claude-code:b" });
+    expect(s.stopSignal).toEqual({ requested: "manual", hostWrites: true });
+    expect((s as any).manualCheckpoint).toEqual({ model: "api::other", account: "claude-code:b" });
+    expect(prompts(host).at(-1).prompt).toBeNull();
+    expect(runAgent).not.toHaveBeenCalled();
+    host._sessions.delete(a.id);
+  });
+
+  it("cancelling the manual checkpoint card neither stops the run nor writes", async () => {
+    const { host, a } = await fixture();
+    const s = session(); s.history = [{ kind: "user", text: "go" }] as any; host._sessions.set(a.id, s);
+    await host.createCheckpoint(a.id);
+    await host._resolveCheckpointPrompt(a.id, { choice: "cancel" });
+    expect(s.stopSignal).toEqual({});
+    expect(prompts(host).at(-1).prompt).toBeNull();
     expect(runAgent).not.toHaveBeenCalled();
     host._sessions.delete(a.id);
   });
 
   it("leaves a stop that is already in progress alone", async () => {
     const { host, a } = await fixture();
-    const s = session(); s.stopSignal.requested = "account-switch"; host._sessions.set(a.id, s);
+    const s = session(); s.history = [{ kind: "user", text: "go" }] as any; s.stopSignal.requested = "account-switch"; host._sessions.set(a.id, s);
     await host.createCheckpoint(a.id);
+    expect(prompts(host)).toEqual([]);
     expect(s.stopSignal.requested).toBe("account-switch");
     host._sessions.delete(a.id);
+  });
+
+  it("disables a checkpoint so the conversation no longer continues from it, and enables it again", async () => {
+    const { host, store, a } = await fixture();
+    const record = { path: "/workspace/.opencursor/checkpoints/c/1.md", at: Date.now(), reason: "manual" as const };
+    await store.update(a.id, { turns: [{ role: "user", text: "go" }, { role: "assistant", blocks: [{ kind: "checkpoint", status: "done", reason: "manual", path: record.path, at: record.at }] }],
+      contextState: { savedCheckpoint: record } });
+    const box = () => (store.get(a.id)!.turns.at(-1) as any).blocks.at(-1);
+    await host._setCheckpointDisabled(a.id, record.path, true);
+    expect(store.get(a.id)!.contextState?.savedCheckpoint).toBeUndefined();
+    expect(box()).toMatchObject({ kind: "checkpoint", disabled: true });
+    await host._setCheckpointDisabled(a.id, record.path, false);
+    expect(store.get(a.id)!.contextState?.savedCheckpoint).toEqual(record);
+    expect(box().disabled).toBeUndefined();
   });
 
   it("gives each run its own stop signal and arms account-switch checkpoints", async () => {
@@ -984,6 +1018,9 @@ describe("manual checkpoints and continuations on another account", () => {
       opts.emit({ type: "checkpoint", status: "done", reason: "manual", path: record.path, at: record.at });
     });
     await host.createCheckpoint(a.id);
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(prompts(host).at(-1).prompt).toMatchObject({ kind: "manual", warm: true });
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint" });
     expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ checkpointOnly: true, checkpointReason: "manual", contextState: expect.objectContaining({ servingAccount: "claude-code:b" }) }));
     const saved = store.get(a.id)!;
     expect(saved.contextState?.savedCheckpoint).toEqual(record);
@@ -996,9 +1033,13 @@ describe("manual checkpoints and continuations on another account", () => {
     await store.update(a.id, { steps: [{ kind: "user", text: "go" }], turns: [{ role: "user", text: "go" }], contextState: { lastPromptAt: Date.now(), cacheTtlMs: HOUR } });
     let release!: () => void;
     vi.mocked(runAgent).mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
-    const first = host.createCheckpoint(a.id);
-    const second = host.createCheckpoint(a.id);
+    await host.createCheckpoint(a.id);
+    const first = host._resolveCheckpointPrompt(a.id, { choice: "checkpoint" });
     await vi.waitFor(() => expect(runAgent).toHaveBeenCalledOnce());
+    // The card is busy writing, and asking again while it writes opens no second card.
+    const second = host._resolveCheckpointPrompt(a.id, { choice: "checkpoint" });
+    await host.createCheckpoint(a.id);
+    expect(prompts(host)).toHaveLength(1);
     release();
     await Promise.all([first, second]);
     expect(runAgent).toHaveBeenCalledOnce();
@@ -1288,6 +1329,7 @@ describe("send routing and the checkpoint decision card", () => {
   it("writes an unasked checkpoint on the account that holds the cache, not the one on the chip", async () => {
     const { host, a } = await switching({}, { oauthAccountId: "claude-code:b" });
     await host.createCheckpoint(a.id);
+    await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint" });
     expect(vi.mocked(runAgent).mock.calls[0][0]).toMatchObject({ checkpointOnly: true, checkpointReason: "manual", oauthAccountId: "claude-code:a" });
   });
 
@@ -1354,10 +1396,13 @@ describe("send routing and the checkpoint decision card", () => {
     const { host, store, a } = await fixture();
     host._resolveProviderForModel = vi.fn(async (id: string) => ({ baseUrl: "https://api.example.test", apiKey: "test", model: id, anthropic: false }));
     await store.update(a.id, { steps: steps(2) });
-    vi.mocked(runAgent).mockImplementationOnce(async () => { await host.createCheckpoint(a.id); });
+    vi.mocked(runAgent).mockImplementationOnce(async () => {
+      await host.createCheckpoint(a.id);
+      await host._resolveCheckpointPrompt(a.id, { choice: "checkpoint", model: "api::other" });
+    });
     await host._handleMessage("go", undefined, { convId: a.id });
     await vi.waitFor(() => expect(runAgent).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(runAgent).mock.calls[1][0]).toMatchObject({ checkpointOnly: true, checkpointReason: "manual" });
+    expect(vi.mocked(runAgent).mock.calls[1][0]).toMatchObject({ checkpointOnly: true, checkpointReason: "manual", model: "api::other" });
   });
 
   it("never asks about a checkpoint for a local model", async () => {

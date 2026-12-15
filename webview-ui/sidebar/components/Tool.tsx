@@ -17,8 +17,9 @@ import { Icon, IconName } from "../../shared/icons";
 import { basename } from "../../shared/markdown";
 import { MarkdownView } from "../../shared/MarkdownView";
 import { vscode } from "../../shared/vscode";
-import type { ToolBlock, OutMessage, AssistantBlock, FileIconInfo, ModelDef, OAuthAccountChoice } from "../types";
+import type { ToolBlock, OutMessage, AssistantBlock, FileIconInfo, ModelDef, ModelOption, OAuthAccountChoice } from "../types";
 import { oauthKindOfModel } from "../types";
+import { HeadReset, ModelOptions, ModelRow, triggerSummary } from "./ModelOptions";
 
 function post(msg: OutMessage) {
   vscode.postMessage(msg);
@@ -177,6 +178,9 @@ export interface ModelPickerContextValue {
   /** Connected OAuth accounts and the active chat's pin ("" = Auto). */
   oauthAccounts?: OAuthAccountChoice[];
   oauthAccountId?: string;
+  /** Per-model options are global, so inline pickers edit the same settings as the composer. */
+  onSaveModelOptions?: (modelId: string, options: ModelOption[]) => void;
+  onResetModelOptions?: (modelId: string) => void;
 }
 
 export const ModelPickerContext = React.createContext<ModelPickerContextValue>({
@@ -289,9 +293,11 @@ export function InlineModelPicker({
   selected: string;
   onSelect: (modelId: string) => void;
 }) {
-  const { models, modelList, selectedModel: defaultModel } = React.useContext(ModelPickerContext);
+  const { models, modelList, selectedModel: defaultModel, onSaveModelOptions, onResetModelOptions } = React.useContext(ModelPickerContext);
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
+  const [editingId, setEditingId] = React.useState<string | null>(null);
+  React.useEffect(() => { if (!open) { setEditingId(null); setQuery(""); } }, [open]);
   const triggerRef = React.useRef<HTMLSpanElement>(null);
   const pickerRef = React.useRef<HTMLDivElement>(null);
 
@@ -312,14 +318,16 @@ export function InlineModelPicker({
     return () => document.removeEventListener("mousedown", onDocDown);
   }, [open]);
 
-  if (list.length === 0 && !selected && !defaultModel) return null;
-
   const effective = selected || defaultModel;
   const matched =
     list.find((m) => m.id === effective) ||
     list.find((m) => (m.modelId || m.id.replace(/^.*::/, "")) === effective.replace(/^.*::/, ""));
   const currentId = matched?.id || effective;
   const selLabel = matched ? `${matched.providerName ? `${matched.providerName} · ` : ""}${matched.name}` : shortModelName(effective) || "Select model";
+  const summary = triggerSummary(matched);
+  const editing = editingId ? list.find((m) => m.id === editingId) || null : null;
+  const canEdit = !!onSaveModelOptions && !!onResetModelOptions;
+  const pick = (id: string) => { onSelect(id); setOpen(false); };
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -346,6 +354,8 @@ export function InlineModelPicker({
     return [...groups.entries()];
   }, [filtered]);
 
+  if (list.length === 0 && !selected && !defaultModel) return null;
+
   const rect = open ? triggerRef.current?.getBoundingClientRect() : undefined;
   const pickerStyle: React.CSSProperties = rect
     ? {
@@ -366,7 +376,7 @@ export function InlineModelPicker({
       tabIndex={0}
       aria-label="Choose model to resume with"
       aria-expanded={open}
-      title={`Resume model: ${selLabel}`}
+      title={`Resume model: ${[selLabel, summary].filter(Boolean).join(" · ")}`}
       onClick={(e) => {
         e.stopPropagation();
         setOpen((v) => !v);
@@ -383,6 +393,7 @@ export function InlineModelPicker({
       }}
     >
       <span className="label">{selLabel}</span>
+      {summary && <span className="model-summary">{summary}</span>}
       <Icon name="chevD" className="cd" />
       {open &&
         createPortal(
@@ -392,7 +403,28 @@ export function InlineModelPicker({
             data-state="open"
             style={pickerStyle}
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key !== "Escape") return;
+              e.preventDefault();
+              e.stopPropagation();
+              if (editing) setEditingId(null);
+              else setOpen(false);
+            }}
           >
+            {editing && canEdit ? (
+              <div className="model-picker-view">
+                <div className="mp-head">
+                  <button className="mp-back" title="Back" onClick={() => setEditingId(null)}>
+                    <Icon name="chevR" className="mp-back-icon" /> Back
+                  </button>
+                  <span className="mp-head-title">{editing.name}</span>
+                  <HeadReset onReset={() => onResetModelOptions!(editing.id)} />
+                </div>
+                <div className="mp-body">
+                  <ModelOptions model={editing} onChange={(opts) => onSaveModelOptions!(editing.id, opts)} />
+                </div>
+              </div>
+            ) : (
             <div className="model-picker-view">
               <div className="mp-search">
                 <Icon name="search" className="mp-search-icon" />
@@ -409,35 +441,14 @@ export function InlineModelPicker({
                   <React.Fragment key={provName}>
                     <div className="mp-group-label">{provName}</div>
                     {items.map((m) => (
-                      <div
-                        key={m.id}
-                        className={"model-item" + (m.id === currentId ? " active" : "")}
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`Select ${m.name}`}
-                        aria-pressed={m.id === currentId}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelect(m.id);
-                          setOpen(false);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            onSelect(m.id);
-                            setOpen(false);
-                          }
-                        }}
-                      >
-                        <span className="model-item-name">{m.name}</span>
-                        {m.id === currentId && <Icon name="check" className="model-item-check" />}
-                      </div>
+                      <ModelRow key={m.id} m={m} selected={currentId} editingId={editingId} onSelect={pick}
+                        onEdit={canEdit ? setEditingId : undefined} onReset={onResetModelOptions} />
                     ))}
                   </React.Fragment>
                 ))}
               </div>
             </div>
+            )}
           </div>,
           document.body,
         )}

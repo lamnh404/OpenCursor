@@ -24,7 +24,11 @@ export type CompactionDecision =
 export type QuotaWake = { action: "manual"; model?: string; account?: string };
 
 /** A request to stop at the next safe boundary and checkpoint; one object is shared by a run and its subagents. */
-export interface StopSignal { requested?: "manual" | "account-switch" }
+export interface StopSignal {
+	requested?: "manual" | "account-switch";
+	/** Manual stop whose checkpoint the host writes after the run, with the model and account the user picked. */
+	hostWrites?: boolean;
+}
 
 /** User's answer when the failing account could not write its own checkpoint. */
 export type CheckpointDecision =

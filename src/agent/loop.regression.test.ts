@@ -2121,6 +2121,20 @@ describe("batch ordering and abort registration", () => {
       expect(fixture.requests).toHaveLength(2);
     });
 
+    it("stops without writing when the host writes the manual checkpoint itself", async () => {
+      const stopSignal: StopSignal = {};
+      const contextState: State = {};
+      const { events, history } = await run([
+        () => { stopSignal.requested = "manual"; stopSignal.hostWrites = true; return toolTurn(call("Read", { path: "a.ts" }, "read-1")); },
+      ], { stopSignal, checkpointDir: await tempDir(), contextState });
+      expect(contextState.savedCheckpoint).toBeUndefined();
+      expect(events.some(event => event.type === "checkpoint")).toBe(false);
+      expect(stopSignal).toEqual({ requested: undefined, hostWrites: undefined });
+      expect(history.at(-1)).toMatchObject({ kind: "assistant", text: expect.stringContaining("Stopped for a manual checkpoint") });
+      expect(events).toContainEqual({ type: "run-status", status: "finished" });
+      expect(fixture.requests).toHaveLength(1);
+    });
+
     it("lets a running subagent checkpoint before the parent on a manual stop", async () => {
       const stopSignal: StopSignal = {};
       const contextState: State = {};
