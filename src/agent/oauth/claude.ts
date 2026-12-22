@@ -33,6 +33,8 @@ export const CLAUDE_OAUTH_CONFIG = {
   path: "/callback",
   scope: "org:create_api_key user:profile user:inference",
   models: [
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",

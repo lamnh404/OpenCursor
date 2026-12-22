@@ -42,6 +42,7 @@ describe("shared provider catalog", () => {
   it("lists the October 2026 frontier models on every provider that serves them", () => {
     const has = (kind: string, id: string) => MODEL_CATALOG.some(model => model.id === id && kindMatches(model.kind, kind));
     for (const [kind, id] of [
+      ["anthropic", "claude-opus-5-6"], ["claude-code", "claude-opus-5-6"], ["anthropic", "claude-sonnet-5-6"], ["claude-code", "claude-sonnet-5-6"],
       ["anthropic", "claude-sonnet-5-5"], ["claude-code", "claude-sonnet-5-5"], ["anthropic", "claude-haiku-5-5"], ["claude-code", "claude-haiku-5-5"],
       ["openai", "gpt-6.1-sol"], ["codex", "gpt-6.1-sol"], ["openai", "gpt-6.1-terra"], ["google", "gemini-4-argon"],
       ["github", "claude-sonnet-5.5"], ["github", "claude-haiku-5.5"], ["github", "gpt-6.1-sol"], ["kiro", "claude-opus-5.5"],
@@ -52,6 +53,9 @@ describe("shared provider catalog", () => {
     expect(effortOf("gpt-6.1-sol", "openai")).not.toContain("none");
     expect(effortOf("gpt-6.1-terra", "openai")).toContain("none");
     expect(effortOf("gemini-4-argon", "google")).toEqual(["low", "medium", "high"]);
+    expect(MODEL_CATALOG.find(model => model.id === "claude-opus-5-6")?.options?.find(option => option.key === "thinking")?.values).toEqual(["adaptive"]);
+    expect(MODEL_CATALOG.find(model => model.id === "claude-sonnet-5-6")?.options?.find(option => option.key === "thinking")?.values).toEqual(["adaptive"]);
+    expect(MODEL_CATALOG.find(model => model.id === "claude-sonnet-5-6")?.options?.find(option => option.key === "reasoning_effort")?.value).toBe("medium");
     expect(MODEL_CATALOG.find(model => model.id === "claude-sonnet-5-5")?.options?.find(option => option.key === "thinking")?.values).toEqual(["adaptive"]);
   });
 

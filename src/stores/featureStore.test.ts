@@ -239,6 +239,13 @@ describe("current flagship catalog boundaries", () => {
     expect(selected(storeWith(), model, "reasoning_effort").value).toBe("medium");
   });
 
+  it.each(["claude-opus-5-6", "claude-sonnet-5-6"])("migrates %s stale disabled thinking without losing max effort or enabling fast mode", (model) => {
+    const store = storeWith({ [`anthropic:${model}`]: [oldOption("thinking", "disabled"), oldOption("reasoning_effort", "max"), oldOption("speed", "fast")] });
+    expect(optionsToParams(store.optionsFor(model, "anthropic"))).toEqual({ thinking: "adaptive", reasoningEffort: "max", maxContext: "1m" });
+    expect(selected(store, model, "thinking").values).toEqual(["adaptive"]);
+    expect(selected(storeWith(), model, "reasoning_effort").value).toBe("medium");
+  });
+
   it.each([
     ["grok-4.7", "xai", "high", "500k"],
     ["deepseek-flash", "deepseek", "high", "1m"],

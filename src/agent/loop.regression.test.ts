@@ -994,7 +994,9 @@ describe("runAgent context consumption", () => {
 		expect(report).toMatch(/Stack:\n\s+at /);
 	});
 
-	it("does not fall back when the failing model is already Claude Sonnet 5.5", () => {
+	it("prefers Claude Sonnet 5.6 for compaction fallback, falls back to 5.5, and skips when already failing on it", () => {
+		expect(findCompactionFallbackModel(["a", "__oauth__:claude-code::claude-sonnet-5-5", "__oauth__:claude-code::claude-sonnet-5-6"], "a")).toBe("__oauth__:claude-code::claude-sonnet-5-6");
+		expect(findCompactionFallbackModel(["a", "__oauth__:claude-code::claude-sonnet-5-6", "__oauth__:claude-code::claude-sonnet-5-5"], "__oauth__:claude-code::claude-sonnet-5-6")).toBeUndefined();
 		expect(findCompactionFallbackModel(["a", "__oauth__:claude-code::claude-sonnet-5.5"], "__oauth__:claude-code::claude-sonnet-5.5")).toBeUndefined();
 		expect(findCompactionFallbackModel(["a", "claude-sonnet-5-5-20260101"], "a")).toBe("claude-sonnet-5-5-20260101");
 		expect(findCompactionFallbackModel(["a", "claude-sonnet-5"], "a")).toBeUndefined();
@@ -2490,8 +2492,8 @@ describe("batch ordering and abort registration", () => {
     const backend = BUILTIN_TEAM_SUBAGENTS.find((s: { id: string }) => s.id === "team-backend-developer")!;
     const architect = BUILTIN_TEAM_SUBAGENTS.find((s: { id: string }) => s.id === "team-architect")!;
     expect(explorer.model).toBe("__oauth__:antigravity::gemini-3.8-flash-high");
-    expect(backend.model).toBe("__oauth__:claude-code::claude-sonnet-5-5");
-    expect(architect.model).toBe("__oauth__:claude-code::claude-opus-5-5");
+    expect(backend.model).toBe("__oauth__:claude-code::claude-sonnet-5-6");
+    expect(architect.model).toBe("__oauth__:claude-code::claude-opus-5-6");
     for (const sub of BUILTIN_TEAM_SUBAGENTS) {
       if (sub.model?.startsWith("__oauth__:antigravity::")) {
         expect(sub.model).toMatch(/^__oauth__:antigravity::gemini-/);

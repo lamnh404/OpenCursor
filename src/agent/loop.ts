@@ -371,7 +371,10 @@ export function describeCompactionFailure(error: unknown, context: { model: stri
 	return lines.join("\n");
 }
 
-const COMPACTION_FALLBACK_MODEL = /(?:^|[:/])claude-sonnet-5[.-]5(?:$|[^\d])/i;
+const COMPACTION_FALLBACK_MODELS = [
+	/(?:^|[:/])claude-sonnet-5[.-]6(?:$|[^\d])/i,
+	/(?:^|[:/])claude-sonnet-5[.-]5(?:$|[^\d])/i,
+];
 
 /** The model tried automatically after the first summary attempt fails. */
 /**
@@ -386,8 +389,12 @@ export function subagentModelChoiceBlock(available: readonly string[] | undefine
 }
 
 export function findCompactionFallbackModel(available: readonly string[] | undefined, failedModel: string): string | undefined {
-	const fallback = available?.find((m) => COMPACTION_FALLBACK_MODEL.test(m));
-	return fallback && fallback.toLowerCase() !== failedModel.toLowerCase() ? fallback : undefined;
+	if (!available?.length) return undefined;
+	for (const pattern of COMPACTION_FALLBACK_MODELS) {
+		const fallback = available.find((m) => pattern.test(m));
+		if (fallback) return fallback.toLowerCase() !== failedModel.toLowerCase() ? fallback : undefined;
+	}
+	return undefined;
 }
 
 export function compactionReasoning(level: string, base?: ModelParams): { modelParams: ModelParams; thinkingLevel: string } {
@@ -686,6 +693,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						"__oauth__:antigravity::gemini-3.8-flash",
 						"__oauth__:antigravity::gemini-3-flash-agent",
 						"__oauth__:antigravity::gemini-3-flash",
+						"__oauth__:claude-code::claude-sonnet-5-6",
 						"__oauth__:claude-code::claude-sonnet-5-5",
 					];
 					for (const fb of geminiFallbacks) {

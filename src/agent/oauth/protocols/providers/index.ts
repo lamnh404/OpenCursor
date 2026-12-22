@@ -464,7 +464,7 @@ export const PROVIDERS: Record<string, ProviderTransport> = {
             "Anthropic-Version": "2023-06-01",
             "Anthropic-Beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24",
             "Anthropic-Dangerous-Direct-Browser-Access": "true",
-            "User-Agent": "claude-cli/2.1.337 (external, cli)",
+            "User-Agent": "claude-cli/2.1.354 (external, cli)",
             "X-App": "cli",
             "X-Stainless-Retry-Count": "0",
             "X-Stainless-Runtime-Version": "v26.12.1",
@@ -4396,6 +4396,10 @@ export const PROVIDER_MODELS: Record<string, ProviderModel[]> = {
     ],
     "claude": [
         {
+            "id": "claude-opus-5-6",
+            "name": "Claude Opus 5.6"
+        },
+        {
             "id": "claude-opus-5-5",
             "name": "Claude Opus 5.5"
         },
@@ -4414,6 +4418,10 @@ export const PROVIDER_MODELS: Record<string, ProviderModel[]> = {
         {
             "id": "claude-fable-5",
             "name": "Claude Fable 5"
+        },
+        {
+            "id": "claude-sonnet-5-6",
+            "name": "Claude Sonnet 5.6"
         },
         {
             "id": "claude-sonnet-5-5",
@@ -4434,6 +4442,10 @@ export const PROVIDER_MODELS: Record<string, ProviderModel[]> = {
     ],
     "cc": [
         {
+            "id": "claude-opus-5-6",
+            "name": "Claude Opus 5.6"
+        },
+        {
             "id": "claude-opus-5-5",
             "name": "Claude Opus 5.5"
         },
@@ -4452,6 +4464,10 @@ export const PROVIDER_MODELS: Record<string, ProviderModel[]> = {
         {
             "id": "claude-fable-5",
             "name": "Claude Fable 5"
+        },
+        {
+            "id": "claude-sonnet-5-6",
+            "name": "Claude Sonnet 5.6"
         },
         {
             "id": "claude-sonnet-5-5",

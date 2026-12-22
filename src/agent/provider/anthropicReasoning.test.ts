@@ -51,19 +51,21 @@ describe("Anthropic supported thinking and effort settings", () => {
     expect(body.output_config).toEqual({ effort: "high" });
   });
 
-  it.each(["low", "medium", "high", "xhigh", "max"])("keeps Opus 5.5 thinking adaptive at %s effort after stale settings", (reasoningEffort) => {
-    for (const thinking of ["disabled", "enabled", "adaptive"]) {
-      const { body, betas } = configure("claude-opus-5-5", { thinking, reasoningEffort });
-      expect(body.thinking).toEqual({ type: "adaptive", display: "summarized" });
-      expect(body.output_config).toEqual({ effort: reasoningEffort });
-      expect(body).not.toHaveProperty("temperature");
-      expect(body.max_tokens).toBe(8192);
-      expect(betas).toEqual([]);
+  it.each(["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"])("keeps %s thinking adaptive at every effort after stale settings", (model) => {
+    for (const reasoningEffort of ["low", "medium", "high", "xhigh", "max"]) {
+      for (const thinking of ["disabled", "enabled", "adaptive"]) {
+        const { body, betas } = configure(model, { thinking, reasoningEffort });
+        expect(body.thinking).toEqual({ type: "adaptive", display: "summarized" });
+        expect(body.output_config).toEqual({ effort: reasoningEffort });
+        expect(body).not.toHaveProperty("temperature");
+        expect(body.max_tokens).toBe(8192);
+        expect(betas).toEqual([]);
+      }
     }
   });
 
-  it("does not override Opus 5.5's medium effort default when only a stale thinking mode is supplied", () => {
-    const { body } = configure("claude-opus-5-5", { thinking: "disabled" });
+  it.each(["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"])("does not override %s's medium effort default when only a stale thinking mode is supplied", (model) => {
+    const { body } = configure(model, { thinking: "disabled" });
     expect(body.thinking).toEqual({ type: "adaptive", display: "summarized" });
     expect(body).not.toHaveProperty("output_config");
   });

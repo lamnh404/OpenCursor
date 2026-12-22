@@ -401,11 +401,13 @@ export const PROVIDER_MODEL_IDS: Record<string, string[]> = {
     "codex-auto-review"
   ],
   "claude": [
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-fable-5-2",
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-haiku-5-5",
