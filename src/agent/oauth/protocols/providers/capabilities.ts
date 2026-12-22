@@ -92,6 +92,12 @@ export const MODEL_CAPABILITIES: ProtocolRecord = {
     "claude-fable-5-2": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 },
     "claude-fable-5-1": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 },
     "claude-fable-5.1": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 },
+    // Claude Opus 5.6: same thinking/effort rules as 5.5 (adaptive, always on).
+    // https://platform.claude.com/docs/en/models/opus-5-6/overview
+    "claude-opus-5-6": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 },
+    // Claude Sonnet 5.6: thinking always on; Sonnet 5.5's "between_tools" off switch is a 400.
+    // https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6
+    "claude-sonnet-5-6": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 },
     // Claude Opus 5.5: adaptive thinking is always on; thinking.type "disabled" is a 400 at every effort.
     // https://platform.claude.com/docs/en/models/opus-5-5/overview
     "claude-opus-5-5": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 },

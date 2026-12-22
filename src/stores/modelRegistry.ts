@@ -15,6 +15,7 @@ import { providerApiKeyPool } from "../agent/provider/apiKeyPool";
 import { OAUTH_KINDS } from "../shared/oauthProviders";
 import * as oauth from "../agent/oauth";
 import { FeatureStore, providerEnabled, type ModelDef } from "./featureStore";
+import { allAnthropicModelInfo, newAnthropicReleases, planAutoEnable } from "../shared/anthropicModels";
 import type { SettingsManager } from "./settingsManager";
 import { setEmbedModel, setRemoteEmbedModel, EMBED_MODELS } from "../agent/semanticIndex";
 
@@ -24,7 +25,14 @@ export interface AllModels {
 }
 
 let cache: AllModels | null = null;
-let deps: { featureStore: FeatureStore; settingsManager: SettingsManager } | null = null;
+export interface NewModelOptions {
+  /** Model ids this build already ships presets for (the catalog). */
+  knownModelIds: () => Iterable<string>;
+  /** Called with display names after new releases were enabled. */
+  onNewModels?: (names: string[]) => void;
+}
+
+let deps: { featureStore: FeatureStore; settingsManager: SettingsManager; newModels?: NewModelOptions } | null = null;
 let inflight: Promise<AllModels> | null = null;
 let refreshQueued = false;
 const listeners = new Set<(d: AllModels) => void>();
@@ -39,8 +47,8 @@ export function onAllModels(cb: (d: AllModels) => void): () => void {
 }
 
 /** Call once at activation. Prefetches and keeps the list fresh. */
-export function initModelRegistry(featureStore: FeatureStore, settingsManager: SettingsManager) {
-  deps = { featureStore, settingsManager };
+export function initModelRegistry(featureStore: FeatureStore, settingsManager: SettingsManager, newModels?: NewModelOptions) {
+  deps = { featureStore, settingsManager, newModels };
   const invalidate = () => {
     refreshQueued = true;
     void refreshAllModels();
@@ -101,6 +109,7 @@ export function refreshAllModels(): Promise<AllModels> {
       // Do not publish the old snapshot while the new provider is still missing.
     } while (refreshQueued);
     cache = result;
+    await autoEnableNewReleases();
     listeners.forEach(fn => fn(result));
     const em = deps?.featureStore.get().embedModel;
     if (em && !EMBED_MODELS.some(m => m.id === em)) void applyEmbedModel(em);
@@ -109,6 +118,24 @@ export function refreshAllModels(): Promise<AllModels> {
     inflight = null;
   });
   return inflight;
+}
+
+/**
+ * Turn on Claude models that Anthropic released after this build's catalog, so
+ * a launch needs no extension update. Runs once per model; opt-outs are kept.
+ */
+async function autoEnableNewReleases(): Promise<void> {
+  if (!deps?.newModels) return;
+  const { featureStore, newModels } = deps;
+  try {
+    const releases = newAnthropicReleases(allAnthropicModelInfo(), new Set(newModels.knownModelIds()));
+    const plan = planAutoEnable(featureStore.get(), releases);
+    if (!plan) return;
+    await featureStore.set({ enabledModels: plan.enabledModels, autoEnabledModels: plan.autoEnabledModels });
+    newModels.onNewModels?.(plan.added.map((id) => featureStore.nameFor(id, "claude-code")));
+  } catch (err) {
+    console.warn("[OpenCursor] auto-enable of new models failed:", err);
+  }
 }
 
 async function doFetch(): Promise<AllModels> {

@@ -13,7 +13,7 @@ import { SidebarProvider } from './ui/sidebarProvider';
 import { registerInlineReview } from './ui/inlineReview';
 import { registerGitSync } from './integrations/gitSync';
 import { SettingsPanel } from './ui/settingsPanel';
-import { FeatureStore } from './stores/featureStore';
+import { FeatureStore, MODEL_CATALOG } from './stores/featureStore';
 import { setToolTimeoutOverrides } from './agent/tools/shared';
 import { mcpManager } from './integrations/mcpClient';
 import { configureMcpAuthentication } from './integrations/mcpHost';
@@ -100,7 +100,11 @@ export async function activate(context: vscode.ExtensionContext) {
   setOllamaHost(context.globalState.get<string>('ocursor.ollamaEndpoint', 'http://localhost:11434'));
   // Prefetch the provider-grouped model list so every UI (settings, pickers)
   // renders instantly from the backend cache.
-  initModelRegistry(featureStore, settingsManager);
+  // New Claude releases from /v1/models are turned on once without an extension update.
+  initModelRegistry(featureStore, settingsManager, {
+    knownModelIds: () => MODEL_CATALOG.map((m) => m.id),
+    onNewModels: (names) => void vscode.window.showInformationMessage(`OpenCursor: new model available and enabled: ${names.join(', ')}. Turn it off in Settings → Models if you don't want it.`),
+  });
 
   // Local semantic index: vectors in globalStorage; warm disk + incremental sync.
   setIndexStorageDir(context.globalStorageUri.fsPath);

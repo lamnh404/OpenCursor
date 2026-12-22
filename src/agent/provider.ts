@@ -17,6 +17,7 @@ import { applyAnthropicReasoning, needsContext1mBeta } from "./provider/anthropi
 import { applyAnthropicSpeed } from "./provider/anthropicSpeed";
 import { applyChatSpeed } from "../shared/modelSpeed";
 import { compareModels } from "../shared/modelSort";
+import { recordAnthropicModels } from "../shared/anthropicModels";
 import { AnthropicUsageTracker } from "./anthropicUsage";
 import { toAnthropic } from "./provider/anthropicMessages";
 import { AnthropicThinkingCollector, anthropicKeyIdentity } from "./provider/anthropicThinking";
@@ -133,6 +134,7 @@ export async function listModels(apiBaseUrl: string, apiKey: string, anthropic?:
     throw new ChatHTTPError(r.status, `models ${r.status}: ${safeProviderDetail(await r.text(), apiKey)}`, retryAfterMs(r));
   }
   const d = (await r.json()) as { data?: { id: string }[] };
+  if (useAnthropic) recordAnthropicModels(d.data);
   return (d.data ?? []).map((m) => ({ id: m.id })).sort(compareModels);
 }
 

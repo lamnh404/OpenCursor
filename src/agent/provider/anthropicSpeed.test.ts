@@ -25,7 +25,7 @@ describe("Anthropic inference speed", () => {
     expect(body).toEqual({ max_tokens: 4096 });
   });
 
-  it.each(["claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-5", "claude-haiku-4-5", "claude-fable-5-1", "claude-opus-5-50", "cx/gpt-6-astra"])("does not send an unsupported fast request to %s", (model) => {
+  it.each(["claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-5", "claude-haiku-4-5", "claude-fable-5-1", "claude-opus-5-50", "claude-opus-5-6", "cx/gpt-6-astra"])("does not send an unsupported fast request to %s", (model) => {
     const body: Record<string, unknown> = { model, speed: "fast" };
     expect(applyAnthropicSpeed(body, model, "fast")).toEqual([]);
     expect(body).toEqual({ model });

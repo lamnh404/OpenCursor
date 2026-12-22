@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { listModels } from "../agent/provider";
 import { listOAuthModels, isConnected, onOAuthStatus } from "../agent/oauth";
 import { initModelRegistry, refreshAllModels, getAllModels, onAllModels } from "./modelRegistry";
+import { clearAnthropicModels, recordAnthropicModels } from "../shared/anthropicModels";
 
 vi.mock("../agent/provider", () => ({ listModels: vi.fn() }));
 vi.mock("../agent/oauth", () => ({
@@ -105,5 +106,29 @@ describe("production provider model registry", () => {
     changed();
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(listModels).toHaveBeenCalledTimes(2);
+  });
+
+  it("enables a newly released Claude model once and announces it", async () => {
+    clearAnthropicModels();
+    recordAnthropicModels([
+      { id: "claude-opus-5-6", created_at: "2026-12-21T00:00:00Z", line: "opus", lifecycle: "active" },
+      { id: "claude-opus-5-7", display_name: "Claude Opus 5.7", created_at: "2027-03-01T00:00:00Z", line: "opus", lifecycle: "active" },
+    ]);
+    vi.mocked(listModels).mockResolvedValue([]);
+    vi.mocked(listOAuthModels).mockResolvedValue([]);
+    let features: any = { providers: [], embedModel: "minilm", enabledModels: ["claude-opus-5-6"], disabledModels: [], autoEnabledModels: [] };
+    const set = vi.fn(async (patch: any) => { features = { ...features, ...patch }; });
+    const featureStore = { get: () => features, set, onDidChange: vi.fn(), nameFor: (id: string) => (id === "claude-opus-5-7" ? "Claude Opus 5.7" : id), optionsFor: () => [] };
+    const onNewModels = vi.fn();
+    initModelRegistry(featureStore as any, {} as any, { knownModelIds: () => ["claude-opus-5-6"], onNewModels });
+    await refreshAllModels();
+    expect(features.enabledModels).toEqual(["claude-opus-5-6", "claude-opus-5-7"]);
+    expect(onNewModels).toHaveBeenCalledWith(["Claude Opus 5.7"]);
+    // A later opt-out must survive the next refresh.
+    features = { ...features, enabledModels: ["claude-opus-5-6"], disabledModels: ["claude-opus-5-7"] };
+    await refreshAllModels();
+    expect(features.enabledModels).toEqual(["claude-opus-5-6"]);
+    expect(set).toHaveBeenCalledOnce();
+    clearAnthropicModels();
   });
 });

@@ -4396,6 +4396,14 @@ export const PROVIDER_MODELS: Record<string, ProviderModel[]> = {
     ],
     "claude": [
         {
+            "id": "claude-opus-5-6",
+            "name": "Claude Opus 5.6"
+        },
+        {
+            "id": "claude-sonnet-5-6",
+            "name": "Claude Sonnet 5.6"
+        },
+        {
             "id": "claude-opus-5-5",
             "name": "Claude Opus 5.5"
         },
@@ -4433,6 +4441,14 @@ export const PROVIDER_MODELS: Record<string, ProviderModel[]> = {
         }
     ],
     "cc": [
+        {
+            "id": "claude-opus-5-6",
+            "name": "Claude Opus 5.6"
+        },
+        {
+            "id": "claude-sonnet-5-6",
+            "name": "Claude Sonnet 5.6"
+        },
         {
             "id": "claude-opus-5-5",
             "name": "Claude Opus 5.5"

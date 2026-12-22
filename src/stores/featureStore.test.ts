@@ -7,8 +7,9 @@
  * Licensed under the MIT License. See LICENSE file in the project root.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FeatureStore, MODEL_CATALOG, kindMatches, optionsToParams } from "./featureStore";
+import { clearAnthropicModels, recordAnthropicModels } from "../shared/anthropicModels";
 import type { FeatureConfig, ModelOption } from "./featureStore";
 import { BUILTIN_TEAM_SUBAGENTS } from "../agent/teams";
 
@@ -255,4 +256,32 @@ describe("current flagship catalog boundaries", () => {
     expect(optionsToParams(store.optionsFor(model, kind))).toMatchObject({ reasoningEffort: effort, maxContext: context });
   });
 
+});
+
+describe("models released after this build", () => {
+  const yes = { supported: true }, no = { supported: false };
+  const release = {
+    id: "claude-opus-5-7", display_name: "Claude Opus 5.7", created_at: "2027-03-01T00:00:00Z", lifecycle: "active", line: "opus",
+    max_input_tokens: 1_000_000, max_tokens: 128_000,
+    capabilities: {
+      thinking: { supported: true, types: { adaptive: yes, enabled: no, disabled: no, between_tools: no } },
+      effort: { supported: true, low: yes, medium: yes, high: yes, xhigh: yes, max: yes },
+    },
+  };
+  afterEach(() => clearAnthropicModels());
+
+  it("derives name and options from the Models API for Claude kinds only", () => {
+    recordAnthropicModels([release]);
+    const store = storeWith({ "claude-code:claude-opus-5-7": [oldOption("thinking", "disabled"), oldOption("reasoning_effort", "high")] });
+    expect(store.nameFor("claude-opus-5-7", "claude-code")).toBe("Claude Opus 5.7");
+    const options = store.optionsFor("claude-opus-5-7", "claude-code");
+    expect(options.find((o) => o.key === "thinking")).toMatchObject({ value: "adaptive", values: ["adaptive"] });
+    expect(optionsToParams(options)).toEqual({ thinking: "adaptive", reasoningEffort: "high", maxContext: "1m" });
+    expect(store.nameFor("claude-opus-5-7", "openai")).toBe("claude-opus-5-7");
+  });
+
+  it("keeps curated catalog options ahead of advertised capabilities", () => {
+    recordAnthropicModels([{ ...release, id: "claude-opus-5-6", capabilities: { ...release.capabilities, effort: { supported: true, low: yes, medium: no, high: no, xhigh: no, max: no } } }]);
+    expect(selected(storeWith(), "claude-opus-5-6", "reasoning_effort").values).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  });
 });

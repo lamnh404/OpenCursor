@@ -51,9 +51,9 @@ describe("Anthropic supported thinking and effort settings", () => {
     expect(body.output_config).toEqual({ effort: "high" });
   });
 
-  it.each(["low", "medium", "high", "xhigh", "max"])("keeps Opus 5.5 thinking adaptive at %s effort after stale settings", (reasoningEffort) => {
+  it.each(["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"].flatMap((model) => ["low", "medium", "high", "xhigh", "max"].map((effort) => [model, effort])))("keeps %s thinking adaptive at %s effort after stale settings", (model, reasoningEffort) => {
     for (const thinking of ["disabled", "enabled", "adaptive"]) {
-      const { body, betas } = configure("claude-opus-5-5", { thinking, reasoningEffort });
+      const { body, betas } = configure(model, { thinking, reasoningEffort });
       expect(body.thinking).toEqual({ type: "adaptive", display: "summarized" });
       expect(body.output_config).toEqual({ effort: reasoningEffort });
       expect(body).not.toHaveProperty("temperature");

@@ -8,6 +8,7 @@
  */
 
 import type { ModelParams } from "./types";
+import { ANTHROPIC_EFFORT_LEVELS, anthropicModelInfo, type AnthropicModelInfo } from "../../shared/anthropicModels";
 
 /** Supported settings verified against Anthropic's effort/thinking docs. */
 const ANTHROPIC_EFFORT = /claude-(opus-4-[5678]|opus-5|sonnet-4-6|sonnet-5|haiku-5|fable-5|mythos)/i;
@@ -25,9 +26,11 @@ const ANTHROPIC_DISABLE_NEEDS_LOW_EFFORT = /claude-(opus-5|haiku-5)/i;
  * accepted only at high effort or below and takes no other thinking field.
  * https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5 */
 const ANTHROPIC_BETWEEN_TOOLS = /claude-sonnet-5-5/i;
-/** Opus 5.5 / Fable 5 / Mythos: thinking is always on; disabled returns 400.
- * https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5 */
-const ANTHROPIC_NO_DISABLE = /claude-(opus-5-5|fable-5|mythos)/i;
+/** Opus 5.6/5.5 / Sonnet 5.6 / Fable 5 / Mythos: thinking is always on; disabled returns 400.
+ * https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5
+ * https://platform.claude.com/docs/en/models/opus-5-6/overview
+ * https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6 */
+const ANTHROPIC_NO_DISABLE = /claude-(opus-5-[56]|sonnet-5-6|fable-5|mythos)/i;
 /**
  * Kept for callers of the existing provider API. The legacy context beta was
  * retired on April 30, 2026; current 1M models use that window without a beta.
@@ -37,8 +40,16 @@ export function needsContext1mBeta(_model: string): boolean {
   return false;
 }
 
-function normalizeEffort(model: string, effort: string | undefined): string | undefined {
-  if (!effort || !EFFORT_LEVELS.has(effort) || !ANTHROPIC_EFFORT.test(model)) return undefined;
+function normalizeEffort(model: string, effort: string | undefined, info?: AnthropicModelInfo): string | undefined {
+  if (!effort || !EFFORT_LEVELS.has(effort)) return undefined;
+  // The Models API's list is authoritative; step down to the nearest supported
+  // level so a saved setting never raises spending or sends a rejected value.
+  if (info?.effort) {
+    const order: readonly string[] = ANTHROPIC_EFFORT_LEVELS;
+    for (let i = order.indexOf(effort); i >= 0; i--) if (info.effort.includes(order[i])) return order[i];
+    return undefined;
+  }
+  if (!ANTHROPIC_EFFORT.test(model)) return undefined;
   // Saved settings may predate the catalog's per-model restrictions. Avoid
   // replaying unsupported xhigh/max values, and do not increase token spending.
   if (effort === "xhigh" && !ANTHROPIC_XHIGH_EFFORT.test(model)) return "high";
@@ -63,22 +74,29 @@ export function applyAnthropicReasoning(
 ): string[] {
   const betas: string[] = [];
   let mode = params?.thinking; // "disabled" | "adaptive" | "enabled" | undefined
-  let effort = normalizeEffort(model, params?.reasoningEffort);
+  // Advertised capabilities cover models released after this build; the
+  // regexes below remain the fallback before /v1/models has been fetched.
+  const info = anthropicModelInfo(model);
+  const caps = info?.thinking;
+  let effort = normalizeEffort(model, params?.reasoningEffort, info);
+  if (caps && !caps.supported) mode = undefined;
+  const betweenTools = ANTHROPIC_BETWEEN_TOOLS.test(model) || (!!caps && !caps.disabled && caps.betweenTools);
+  const noDisable = ANTHROPIC_NO_DISABLE.test(model) || (!!caps && caps.supported && !caps.disabled && !caps.betweenTools);
 
   // Opus 5.5/Fable/Mythos reject thinking:{disabled} — coerce to adaptive
   // before applying the older Opus 5 restriction so saved effort is preserved.
-  if (mode === "disabled" && ANTHROPIC_NO_DISABLE.test(model)) {
+  if (mode === "disabled" && noDisable) {
     mode = "adaptive";
   }
   // Sonnet 5.5 returns its notes between tool calls as thinking blocks, which
   // are empty at the default display: request summaries so the UI isn't silent.
-  if (!mode && ANTHROPIC_BETWEEN_TOOLS.test(model)) {
+  if (!mode && betweenTools) {
     mode = "adaptive";
   }
 
   // Opus 5 rejects thinking:{disabled} above `high` effort. Clamp rather than
   // sending a request we know will 400.
-  if (mode === "disabled" && effort && (ANTHROPIC_DISABLE_NEEDS_LOW_EFFORT.test(model) || ANTHROPIC_BETWEEN_TOOLS.test(model))
+  if (mode === "disabled" && effort && (ANTHROPIC_DISABLE_NEEDS_LOW_EFFORT.test(model) || betweenTools)
     && (effort === "xhigh" || effort === "max")) {
     effort = "high";
   }
@@ -90,12 +108,12 @@ export function applyAnthropicReasoning(
   // Both Opus 5 and Sonnet 5 default to thinking. Omitting the field when the
   // user selects disabled leaves their default thinking behavior enabled.
   if (mode === "disabled") {
-    body.thinking = { type: ANTHROPIC_BETWEEN_TOOLS.test(model) ? "between_tools" : "disabled" };
+    body.thinking = { type: betweenTools ? "between_tools" : "disabled" };
   }
 
   if (mode && mode !== "disabled") {
-    const canAdaptive = ANTHROPIC_ADAPTIVE.test(model);
-    const canManual = !ANTHROPIC_NO_MANUAL.test(model);
+    const canAdaptive = caps ? caps.adaptive : ANTHROPIC_ADAPTIVE.test(model);
+    const canManual = !ANTHROPIC_NO_MANUAL.test(model) && (!caps || caps.enabled);
     // Manual mode only where the API still accepts it AND the user asked for it
     // (or the model can't do adaptive, e.g. Haiku 4.5 / older Claude 4).
     const useManual = canManual && (mode === "enabled" || !canAdaptive);

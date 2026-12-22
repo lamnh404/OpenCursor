@@ -21,6 +21,7 @@ import { ANTIGRAVITY_CONFIG as ANTIGRAVITY, antigravityHeaders, antigravitySessi
 import type { ModelParams, SamplingParams } from "./provider/types";
 import { OAUTH_KINDS, OAUTH_PROVIDER_DEFINITIONS, isOAuthProviderKind, supportsOAuthQuota } from "../shared/oauthProviders";
 import { compareModels, sortModels } from "../shared/modelSort";
+import { recordAnthropicModels } from "../shared/anthropicModels";
 import type { OAuthLoginOptions, AccountLogin } from "./oauth/accountAuth";
 export type { OAuthLoginOptions } from "./oauth/accountAuth";
 
@@ -1271,6 +1272,7 @@ export async function listOAuthModels(kind: OAuthKind): Promise<string[]> {
       const r = await oauthFetch(acc.id, (fresh) => ({ url: ANTHROPIC.modelsUrl, init: { method: "GET", headers: claudeOAuthHeaders(fresh.accessToken) } }));
       if (r.ok) {
         const d: any = await r.json();
+        recordAnthropicModels(d?.data);
         const ids = (d?.data ?? []).map((m: any) => m.id).filter(Boolean) as string[];
         if (ids.length) {
           // Prefetch may omit brand-new aliases; always keep curated IDs first.

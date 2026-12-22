@@ -11,6 +11,7 @@ import * as vscode from "vscode";
 import { PROVIDER_MODELS } from "../shared/providerModels";
 import { MODEL_PROVIDER_ALIASES } from "../shared/modelAliases";
 import { supportsFastMode, MODEL_SPEED_DESCRIPTION, type ModelSpeed } from "../shared/modelSpeed";
+import { anthropicModelInfo, contextLabel } from "../shared/anthropicModels";
 import type { McpServerConfig } from "../integrations/mcpClient";
 import type { Persona } from "../agent/personas";
 import type { LlamacppModel, LlamacppServerConfig } from "../agent/llamacpp";
@@ -169,11 +170,14 @@ const CURATED_MODEL_CATALOG: ModelDef[] = [
 	{ id: "gpt-5.4", name: "GPT-5.4", kind: ["openai", "codex"], options: [effort("none", ["none", "low", "medium", "high", "xhigh"]), ctx(["128k", "256k", "400k", "1.05m"], "1.05m")] },
 	{ id: "gpt-5.4-mini", name: "GPT-5.4 mini", kind: ["openai", "codex"], options: [effort("none", ["none", "low", "medium", "high", "xhigh"]), ctx(["128k", "400k"], "400k")] },
 	{ id: "gpt-5.3-codex-spark", name: "GPT-5.3 Codex Spark", kind: ["openai", "codex"], options: [effort("high", ["low", "medium", "high", "xhigh"]), ctx(["128k", "256k", "400k"], "400k")] },
-	// Anthropic: Opus 5.5 and Fable always think. Opus 5 can disable thinking only through
+	// Anthropic: Opus 5.6/5.5 and Fable always think. Opus 5 can disable thinking only through
 	// high effort (optionsFor applies that dependent restriction).
+	{ id: "claude-opus-5-6", name: "Claude Opus 5.6", kind: ["anthropic", "claude-code"], options: [thinking("adaptive", ["adaptive"]), effort("medium", ["low", "medium", "high", "xhigh", "max"]), ctx(["300k", "1m"], "1m")] },
 	{ id: "claude-opus-5-5", name: "Claude Opus 5.5", kind: ["anthropic", "claude-code"], options: [thinking("adaptive", ["adaptive"]), effort("medium", ["low", "medium", "high", "xhigh", "max"]), ctx(["300k", "1m"], "1m")] },
 	{ id: "claude-fable-5-2", name: "Claude Fable 5.2", kind: ["anthropic", "claude-code"], options: [thinking("adaptive", ["adaptive"]), effort("high", ["low", "medium", "high", "xhigh", "max"]), ctx(["300k", "1m"], "1m")] },
 	{ id: "claude-fable-5-1", name: "Claude Fable 5.1", kind: ["anthropic", "claude-code"], options: [thinking("adaptive", ["adaptive"]), effort("high", ["low", "medium", "high", "xhigh", "max"]), ctx(["300k", "1m"], "1m")] },
+	// Sonnet 5.6 always thinks and defaults to medium effort (Sonnet 5.5 defaults to high).
+	{ id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", kind: ["anthropic", "claude-code"], options: [thinking("adaptive", ["adaptive"]), effort("medium", ["low", "medium", "high", "xhigh", "max"]), ctx(["300k", "1m"], "1m")] },
 	// Sonnet 5.5 rejects thinking "disabled" (its off switch, "between_tools", is not sent);
 	// Haiku 5.5 can disable thinking only at high effort or below (optionsFor applies that).
 	{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", kind: ["anthropic", "claude-code"], options: [thinking("adaptive", ["adaptive"]), effort("high", ["low", "medium", "high", "xhigh", "max"]), ctx(["300k", "1m"], "1m")] },
@@ -339,6 +343,8 @@ export interface FeatureConfig {
 	enabledModels: string[];
 	/** Models explicitly disabled by the user (overrides catalog defaults). */
 	disabledModels: string[];
+	/** Newly released provider models already enabled once automatically; never re-enabled after a user opt-out. */
+	autoEnabledModels: string[];
 	customPersonas: Persona[];
 	activePersonaId: string;
 	askPersonaOnNewChat: boolean;
@@ -419,6 +425,7 @@ const DEFAULTS: FeatureConfig = {
 	hooks: [],
 	enabledModels: MODEL_CATALOG.filter((m) => m.enabled !== false).map((m) => m.id),
 	disabledModels: [],
+	autoEnabledModels: [],
 	customPersonas: [],
 	activePersonaId: "default",
 	askPersonaOnNewChat: false,
@@ -536,7 +543,9 @@ export class FeatureStore {
 	 *  Models with no catalog context option get a default max_context selector. */
 	optionsFor(modelId: string, kind?: string): ModelOption[] {
 		const cfg = this.get();
-		const def = this.defFor(modelId, kind);
+		const catalogDef = this.defFor(modelId, kind);
+		const advertised = catalogDef?.options ? undefined : advertisedAnthropicOptions(modelId, kind);
+		const def = advertised ? ({ ...catalogDef, options: advertised } as ModelDef) : catalogDef;
 		const saved = (kind ? cfg.modelOptions[`${kind}:${modelId}`] : undefined) ?? cfg.modelOptions[modelId];
 		const base: ModelOption[] = (() => {
 			if (!saved) return def?.options ? [...def.options] : [];
@@ -593,8 +602,36 @@ export class FeatureStore {
 
 	/** Friendly catalog label for an id, or the id itself if not catalogued. */
 	nameFor(modelId: string, kind?: string): string {
-		return this.defFor(modelId, kind)?.name ?? modelId;
+		return this.defFor(modelId, kind)?.name ?? (anthropicKind(kind) ? anthropicModelInfo(modelId)?.displayName : undefined) ?? modelId;
 	}
+}
+
+const anthropicKind = (kind?: string) => !kind || kind === "anthropic" || kind === "claude-code";
+
+/**
+ * Picker options for an uncatalogued Claude model, derived from the Models API.
+ * Mirrors the catalog's style: manual budgets are hidden when adaptive exists.
+ */
+export function advertisedAnthropicOptions(modelId: string, kind?: string): ModelOption[] | undefined {
+	if (!anthropicKind(kind)) return undefined;
+	const info = anthropicModelInfo(modelId);
+	if (!info?.thinking) return undefined;
+	const options: ModelOption[] = [];
+	const t = info.thinking;
+	if (t.supported) {
+		const values = [
+			...(t.disabled ? ["disabled"] : []),
+			...(t.adaptive ? ["adaptive"] : t.enabled ? ["enabled"] : []),
+		];
+		if (values.length) options.push(thinking(values.includes("adaptive") ? "adaptive" : values[values.length - 1], values));
+	}
+	if (info.effort?.length) options.push(effort(info.effort.includes("medium") ? "medium" : info.effort[0], [...info.effort]));
+	if (info.maxInputTokens) {
+		const max = contextLabel(info.maxInputTokens);
+		const values = [...new Set([...["200k", "300k"].filter((v) => parseContextLabel(v) < info.maxInputTokens!), max])];
+		options.push(ctx(values, max));
+	}
+	return options;
 }
 
 /** Catalog display name for a model id (provider-agnostic), or undefined. */
