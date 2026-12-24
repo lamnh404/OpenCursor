@@ -2411,6 +2411,15 @@ button.working-head:focus-visible { outline: 1px solid var(--control-focus-borde
 	word-break: break-word;
 	opacity: 0.9;
 }
+.error-card-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: var(--sp-3);
+	margin-top: var(--sp-3);
+	color: var(--fg);
+}
 .error-card.retrying {
 	display: flex;
 	align-items: center;

@@ -20,6 +20,7 @@ import type { ContextReadInput } from "../contextArchive";
 import { spawnExecutionCommand, cleanupExecutionProcess, currentExecutionProfile } from "../execution";
 import { isOutsideWorkspace } from "../approvalPolicy";
 import { getWorkspaceRoot } from "../../context/workspaceUtils";
+import { TOOL_TIMEOUT_MS, DEFAULT_TOOL_TIMEOUTS_SEC } from "../../shared/toolTimeouts";
 
 // Directories never walked/listed (tools + indexing).
 export { IGNORE, BINARY_EXTS, NOISE_FILES, isNoisePath } from "./ignore";
@@ -45,44 +46,11 @@ export {
 // Per-tool hard timeouts (ms). Prevents a hung Grep/Glob/Shell/etc. from
 // blocking the agent loop forever. Task/AskQuestion excluded (no outer budget).
 // ---------------------------------------------------------------------------
-export const TOOL_TIMEOUT_MS: Record<string, number> = {
-  // Outer safety net: slightly above each tool's own cap so the tool can
-  // clean up (kill process / mark done) before the loop aborts it.
-  Shell: 120_000,
-  AwaitShell: 300_000,
-  Grep: 120_000,
-  Rg: 120_000,
-  Wait: 130_000,
-  Glob: 120_000,
-  FileSearch: 120_000,
-  SemanticSearch: 300_000,
-  SearchDocs: 300_000,
-  ListDir: 60_000,
-  Read: 300_000,
-  ReadLints: 300_000,
-  WebSearch: 300_000,
-  WebFetch: 300_000,
-  StrReplace: 300_000,
-  Write: 300_000,
-  Delete: 60_000,
-  EditNotebook: 300_000,
-  CallMcpTool: 180_000,
-  FetchMcpResource: 120_000,
-  ListMcpResources: 120_000,
-  TodoWrite: 120_000,
-  TodoRead: 120_000,
-  WritePlan: 300_000,
-  SwitchMode: 60_000,
-};
+export { TOOL_TIMEOUT_MS, DEFAULT_TOOL_TIMEOUTS_SEC };
 /** Default when a tool has no explicit entry. */
 export const DEFAULT_TOOL_TIMEOUT_MS = 120_000;
 /** Tools that manage their own lifetime. Task has no outer budget — nested tools already time out. */
 export const NO_TOOL_TIMEOUT = new Set(["AskQuestion", "Task"]);
-
-/** Built-in defaults in seconds (for settings UI). */
-export const DEFAULT_TOOL_TIMEOUTS_SEC: Record<string, number> = Object.fromEntries(
-  Object.entries(TOOL_TIMEOUT_MS).map(([k, v]) => [k, Math.round(v / 1000)]),
-);
 
 /** User overrides from settings (tool name → seconds). Empty/missing = built-in default. */
 let toolTimeoutOverridesSec: Record<string, number> = {};

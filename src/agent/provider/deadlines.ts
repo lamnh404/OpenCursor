@@ -7,7 +7,23 @@
  * Licensed under the MIT License. See LICENSE file in the project root.
  */
 
-/** A deadline applies to each event, never to the total length of a useful run. */
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const streamActivity = new AsyncLocalStorage<() => void>();
+
+/** Keepalive-only silence may last this many idle periods before it counts as a stall. */
+const MAX_KEEPALIVE_IDLE_PERIODS = 10;
+
+/** Report received bytes that may not produce an event, such as keepalive pings. */
+export function noteStreamActivity(): void {
+  streamActivity.getStore()?.();
+}
+
+/**
+ * A deadline applies to each event, never to the total length of a useful run.
+ * Providers can buffer a long tool argument (a whole file) and send only
+ * keepalives meanwhile, so received bytes extend the idle deadline up to a cap.
+ */
 export async function* withStreamDeadline<T>(
   source: (signal: AbortSignal) => AsyncGenerator<T>, signal: AbortSignal,
   firstEventMs = 120_000, idleMs = 180_000,
@@ -26,13 +42,25 @@ export async function* withStreamDeadline<T>(
     for (;;) {
       combined.throwIfAborted();
       // The deadline only covers waiting on the provider, never the consumer.
-      const timer = setTimeout(() => controller.abort(new Error(first
+      const expire = () => controller.abort(new Error(first
         ? "Provider did not begin responding before the connection deadline. Check the endpoint or local model readiness."
-        : "Provider stream stalled before completion. Received output was preserved; no tools were replayed.")), first ? firstEventMs : idleMs);
+        : "Provider stream stalled before completion. Received output was preserved; no tools were replayed."));
+      let timer = setTimeout(expire, first ? firstEventMs : idleMs);
+      let waiting = true;
+      const keepaliveDeadline = Date.now() + idleMs * MAX_KEEPALIVE_IDLE_PERIODS;
+      const onActivity = () => {
+        if (first || !waiting) return;
+        clearTimeout(timer);
+        timer = setTimeout(expire, Math.max(0, Math.min(idleMs, keepaliveDeadline - Date.now())));
+      };
       let result: IteratorResult<T>;
       try {
-        result = await Promise.race([iterator.next(), new Promise<never>((_, reject) => { rejectWait = reject; })]);
+        result = await Promise.race([
+          streamActivity.run(onActivity, () => iterator.next()),
+          new Promise<never>((_, reject) => { rejectWait = reject; }),
+        ]);
       } finally {
+        waiting = false;
         rejectWait = undefined;
         clearTimeout(timer);
       }

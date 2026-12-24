@@ -527,8 +527,8 @@ const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, on
 });
 
 /** An assistant response with its actions; memoized like {@link UserMessage}. */
-const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isRunning, running, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals, onRetry, onFork }: {
-  turn: AssistantTurn; index: number; isRunning: boolean; running: boolean; phase?: string; waitingTasks?: WaitingTask[];
+const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isRunning, running, canResume, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals, onRetry, onFork }: {
+  turn: AssistantTurn; index: number; isRunning: boolean; running: boolean; canResume?: boolean; phase?: string; waitingTasks?: WaitingTask[];
   onImplement?: (path: string) => void; onOpenSubagent?: (callId: string) => void;
   approvals: Record<string, ApprovalRequestInfo>; taskApprovals: Record<string, ApprovalRequestInfo[]>;
   onRetry?: (index: number) => void;
@@ -540,7 +540,7 @@ const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isR
         <Icon name="bot" /> Agent
       </div>
       <div className="bubble">
-        <AssistantContent turn={turn} turnIndex={index} running={running} phase={phase} waitingTasks={waitingTasks}
+        <AssistantContent turn={turn} turnIndex={index} running={running} canResume={canResume} phase={phase} waitingTasks={waitingTasks}
           onImplement={onImplement} onOpenSubagent={onOpenSubagent} approvals={approvals} taskApprovals={taskApprovals} />
       </div>
       <MessageActions variant="assistant" text={responseText(turn.blocks)} disabled={isRunning}
@@ -764,7 +764,17 @@ function formatQuotaCountdown(remainingMs: number): string {
   return parts.join(" ");
 }
 
-function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?: string; defaultModel?: string }) {
+/** The failure that ended this turn, unless later work shows the run already moved past it. */
+function endingError(turn: AssistantTurn): AssistantBlock | undefined {
+  for (let i = turn.blocks.length - 1; i >= 0; i--) {
+    const block = turn.blocks[i];
+    if (block.kind === "error") return block.retrying ? undefined : block;
+    if (block.kind !== "verification" && block.kind !== "checkpoint") return undefined;
+  }
+  return undefined;
+}
+
+function ErrorCard({ block, callId, defaultModel, canResume = false }: { block: ErrorBlock; callId?: string; defaultModel?: string; canResume?: boolean }) {
   const resumeAt = block.retrying?.resumeAt;
   const { selectedModel } = React.useContext(ModelPickerContext);
   const effectiveModel = defaultModel || selectedModel;
@@ -777,7 +787,7 @@ function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?
   React.useEffect(() => {
     setResuming(false);
     setNow(Date.now());
-  }, [block.retrying?.attempt, resumeAt]);
+  }, [block.retrying?.attempt, resumeAt, canResume]);
 
   React.useEffect(() => {
     if (!resumeAt || resuming) return;
@@ -842,6 +852,26 @@ function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?
     <div className="error-card">
       <div className="error-card-head">Request failed</div>
       <div className="error-card-body">{block.message}</div>
+      {canResume && <div className="error-card-actions">
+        <InlineModelPicker selected={chosenModel || effectiveModel || ""} onSelect={setChosenModel} />
+        <InlineAccountPicker model={chosenModel || effectiveModel || ""} selected={chosenAccount} onSelect={setChosenAccount} />
+        <button
+          type="button"
+          className="ap-btn allow error-resume-btn"
+          title="Continue from the last saved step without resending your message"
+          disabled={resuming}
+          onClick={() => {
+            setResuming(true);
+            post({
+              type: "resumeCheckpoint",
+              ...(chosenModel ? { model: chosenModel } : {}),
+              ...(chosenAccount !== undefined ? { account: chosenAccount } : {}),
+            });
+          }}
+        >
+          {resuming ? "Resuming…" : "Resume"}
+        </button>
+      </div>}
     </div>
   );
 }
@@ -960,12 +990,13 @@ function EditableOutput({ turn, turnIndex, blockIndex, kind, render }: {
   return <div className="editable-output editable-text">{render()}{action}</div>;
 }
 
-const AssistantContent = React.memo(function AssistantContent({ turn, turnIndex, running, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals }: {
-  turn: AssistantTurn; turnIndex?: number; running: boolean; phase?: string; waitingTasks?: WaitingTask[];
+const AssistantContent = React.memo(function AssistantContent({ turn, turnIndex, running, canResume, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals }: {
+  turn: AssistantTurn; turnIndex?: number; running: boolean; canResume?: boolean; phase?: string; waitingTasks?: WaitingTask[];
   onImplement?: (path: string) => void; onOpenSubagent?: (callId: string) => void;
   approvals: Record<string, ApprovalRequestInfo>; taskApprovals: Record<string, ApprovalRequestInfo[]>;
 }) {
   const { activity, conclusion } = splitWork(turn, running);
+  const resumable = canResume ? endingError(turn) : undefined;
   const waiting = running && turn.blocks.some(block => block.kind === "error" && !!block.retrying?.resumeAt);
   const forceOpen = turn.blocks.some(block =>
     block.kind === "error" && !!block.retrying?.resumeAt ||
@@ -985,7 +1016,7 @@ const AssistantContent = React.memo(function AssistantContent({ turn, turnIndex,
       </div>;
       if (block.kind === "thinking") return <EditableOutput key={index} turn={turn} turnIndex={turnIndex} blockIndex={sourceIndex(turn, block)} kind="thinking"
         render={(action) => <ThinkingCard block={block} action={action} />} />;
-      if (block.kind === "error") return <div className="block-group" key={index}><ErrorCard block={block} /></div>;
+      if (block.kind === "error") return <div className="block-group" key={index}><ErrorCard block={block} canResume={block === resumable} /></div>;
       if (block.kind === "compaction") return <div className="block-group" key={index}><CompactionCard block={block} /></div>;
       if (block.kind === "checkpoint") return <div className="block-group" key={index}><CheckpointBox block={block} /></div>;
       if (block.kind === "max-steps") return <div className="block-group" key={index}><MaxStepsCard block={block} running={running} /></div>;
@@ -2842,6 +2873,7 @@ export function App() {
                 ) : (
                   <AssistantMessage key={index} turn={turn} index={index} isRunning={isRunning}
                     running={isRunning && (turn === turns[turns.length - 1] || hasLiveWork(turn.blocks))}
+                    canResume={!isRunning && turn === turns[turns.length - 1]}
                     phase={isRunning && turn === turns[turns.length - 1] && !status.error ? status.text : undefined}
                     waitingTasks={isRunning && turn === turns[turns.length - 1] && !status.error ? status.tasks : undefined}
                     onImplement={onImplement} onOpenSubagent={onOpenSubagent} approvals={approvalsByCall} taskApprovals={approvalsByTask}

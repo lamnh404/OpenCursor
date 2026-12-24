@@ -19,6 +19,7 @@ import { DocsSection, type DocSourceInfo, type DocsStatus } from "./DocsSection"
 import { ControlLabelContext, Toggle } from "./panels/Toggle";
 import { setMotionPreference, type MotionPreference } from "../shared/motionPreference";
 import { compareModels } from "../../src/shared/modelSort";
+import { DEFAULT_TOOL_TIMEOUTS_SEC } from "../../src/shared/toolTimeouts";
 
 interface Settings {
   model: string;
@@ -88,32 +89,8 @@ const NAV: { id: Section; label: string; icon: IconName; sep?: boolean }[] = [
   { id: "about", label: "About", icon: "book" },
 ];
 
-/** Built-in tool hard timeouts (seconds). Keep in sync with src/agent/tools/shared.ts. */
-const TOOL_TIMEOUT_DEFAULTS: { name: string; sec: number }[] = [
-  { name: "Shell", sec: 45 },
-  { name: "AwaitShell", sec: 60 },
-  { name: "Grep", sec: 20 },
-  { name: "Glob", sec: 20 },
-  { name: "FileSearch", sec: 15 },
-  { name: "SemanticSearch", sec: 30 },
-  { name: "SearchDocs", sec: 25 },
-  { name: "ListDir", sec: 10 },
-  { name: "Read", sec: 15 },
-  { name: "ReadLints", sec: 15 },
-  { name: "WebSearch", sec: 20 },
-  { name: "WebFetch", sec: 25 },
-  { name: "StrReplace", sec: 20 },
-  { name: "Write", sec: 20 },
-  { name: "Delete", sec: 10 },
-  { name: "EditNotebook", sec: 20 },
-  { name: "CallMcpTool", sec: 45 },
-  { name: "FetchMcpResource", sec: 30 },
-  { name: "ListMcpResources", sec: 15 },
-  { name: "TodoWrite", sec: 15 },
-  { name: "TodoRead", sec: 15 },
-  { name: "WritePlan", sec: 10 },
-  { name: "SwitchMode", sec: 5 },
-];
+/** Built-in tool hard timeouts (seconds). */
+const TOOL_TIMEOUT_DEFAULTS = Object.entries(DEFAULT_TOOL_TIMEOUTS_SEC).map(([name, sec]) => ({ name, sec }));
 
 /** Search terms per section so the nav filter finds settings inside pages too. */
 const SECTION_KEYWORDS: Partial<Record<Section, string>> = {

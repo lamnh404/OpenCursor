@@ -897,6 +897,27 @@ describe("production chat application lifecycle", () => {
     vi.useRealTimers();
   });
 
+  it("offers Resume on the failure that ended the last turn, and only there", () => {
+    const error = () => ({ kind: "error", message: "Provider stream stalled before completion." });
+    initial({ runningConvIds: [], turns: [
+      { role: "user", text: "First" }, { role: "assistant", blocks: [error()] },
+      { role: "user", text: "Second" }, { role: "assistant", blocks: [error(), { kind: "text", text: "Recovered" }, error()] },
+    ] });
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".error-resume-btn");
+    expect(container.querySelectorAll(".error-card").length).toBeGreaterThan(1);
+    expect(buttons).toHaveLength(1);
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => buttons[0].click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeCheckpoint" });
+    expect(buttons[0].disabled).toBe(true);
+  });
+
+  it("hides Resume on a failure while the conversation is running", () => {
+    initial({ runningConvIds: ["A"], turns: [{ role: "user", text: "First" }, { role: "assistant", blocks: [{ kind: "error", message: "stalled" }] }] });
+    expect(container.querySelector(".error-card")).not.toBeNull();
+    expect(container.querySelector(".error-resume-btn")).toBeNull();
+  });
+
   it("lets the user pick a replacement model on a 429 quota wait card and sends it with resumeQuotaWait", () => {
     const resumeAt = Date.now() + 90_000;
     initial({
