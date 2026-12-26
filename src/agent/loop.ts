@@ -997,8 +997,10 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			}).finally(() => {
 				collaborator.status = childAC.signal.aborted || childPauseReason ? "interrupted" : childError ? "failed" : "completed";
 				collaborator.result = childReport(); collaborator.updatedAt = Date.now(); activeAgents.delete(childId);
+				if (!activeAgents.size) quotaGuard?.unwatch();
 			});
 			activeAgents.set(childId, { abort: childAC, promise: runP });
+			quotaGuard?.watch();
 			void onHook?.("subagentStart", { subagent: collaborator.title, id: childId });
 			// Background subagents return immediately; they keep streaming via emit.
 			if (taskOpts?.runInBackground) {
@@ -1273,7 +1275,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		if (record && opts.contextState) opts.contextState.savedCheckpoint = record;
 		return;
 	}
-	// One guard per run tree; subagents receive the parent's instance.
+	// One guard per run tree; subagents receive the parent's instance and only read its signal.
 	const quotaGuard = opts.quotaGuard ?? (!isSubagent && (opts.quotaGuardPercent ?? 0) > 0 && !chatOnly
 		? new QuotaGuard({
 			percent: opts.quotaGuardPercent!,
@@ -1658,7 +1660,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				break;
 			}
 			if (quotaGuard && !quotaGuard.disarmed) {
-				quotaGuard.poke();
+				if (!isSubagent) quotaGuard.poke();
 				if (quotaGuard.tripped) {
 					const stopText = await stopForQuotaGuard(quotaGuard, quotaGuard.tripped);
 					if (signal.aborted) {
@@ -1986,16 +1988,14 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						}
 						const now = Date.now();
 						const currentOauth = oauthKind;
-						let resumeAt = await resolveQuotaResumeAt({
+						// A 429 right after waking means the advertised reset has not taken effect
+						// yet; the provider's new estimate is unreliable, so retry every minute
+						// without asking the quota endpoint.
+						const resumeAt = quotaWoke ? now + DEFAULT_QUOTA_BACKOFF_MS : await resolveQuotaResumeAt({
 							error: err,
 							now,
 							fetchLimits: currentOauth ? () => getOAuthQuotaLimits(currentOauth, signal, pinnedAccountFor(currentOauth)) : undefined,
 						});
-						// A 429 right after waking means the advertised reset has not taken effect
-						// yet; the provider's new estimate is unreliable, so poll every minute.
-						if (quotaWoke) {
-							resumeAt = Date.now() + DEFAULT_QUOTA_BACKOFF_MS;
-						}
 						const errorMsg = err instanceof Error ? err.message : String(err);
 						emit({
 							type: "retry",

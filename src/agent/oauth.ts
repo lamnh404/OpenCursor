@@ -90,6 +90,9 @@ const antigravityCatalogs = new Map<string, { identity: string; expiresAt: numbe
 const ANTIGRAVITY_CATALOG_TTL_MS = 5 * 60_000;
 /** Failed accounts pause briefly; credential changes and re-enabling reset this. */
 const accountCooldowns = new Map<string, number>();
+/** `until` is when the shared reading (or its failure) may be requested again. */
+interface UsageRead { work: Promise<OAuthUsage>; until: number; failures: number }
+const usageReads = new Map<string, UsageRead>();
 /** Per-account session ids for requests without a conversation key (upstream deriveSessionId). */
 const runtimeSessions = new Map<string, string>();
 function runtimeSessionId(id: string): string {
@@ -127,7 +130,7 @@ export function initOAuth(context: vscode.ExtensionContext) {
   loginGeneration++;
   for (const active of pending.keys()) cancelLogin(active);
   accountLogin?.cancel(); accountLogin = undefined; pendingKind = undefined;
-  accounts.clear(); accountCooldowns.clear(); rrCursor.clear(); refreshing.clear(); resolvingProjects.clear(); antigravityCatalogs.clear();
+  accounts.clear(); accountCooldowns.clear(); usageReads.clear(); rrCursor.clear(); refreshing.clear(); resolvingProjects.clear(); antigravityCatalogs.clear();
   for (const key of Object.keys(loginErrors)) delete loginErrors[key as OAuthKind];
   ctx = context;
   secretWatch?.dispose();
@@ -185,7 +188,7 @@ async function syncStoredAccount(context: vscode.ExtensionContext, generation: n
   const current = accounts.get(id);
   if (!account) {
     if (!current) return;
-    accounts.delete(id); accountCooldowns.delete(id); antigravityCatalogs.delete(id);
+    accounts.delete(id); accountCooldowns.delete(id); usageReads.delete(id); antigravityCatalogs.delete(id);
     emit(); return;
   }
   if (current && JSON.stringify(current) === JSON.stringify(account)) return;
@@ -307,7 +310,7 @@ export async function nextAvailableAccount(kind: OAuthKind, options: { exclude?:
     if (account.id === options.exclude) continue;
     if (options.belowPercent === undefined) return account.id;
     // A failed lookup must not strand the run on an exhausted account.
-    const usage = await getAccountLimits(account.id, options.signal).catch(() => undefined);
+    const usage = await sharedAccountLimits(account.id, options.signal).catch(() => undefined);
     options.signal?.throwIfAborted();
     if (!usage?.limits.some(limit => limit.remaining <= options.belowPercent!)) return account.id;
   }
@@ -330,7 +333,7 @@ async function rankedAccounts(kind: OAuthKind, signal: AbortSignal, preferAccoun
     // Score each account by its limits; fall back to first on any failure.
     const scored = await Promise.all(pool.map(async (a) => {
       try {
-        const u = await getAccountLimits(a.id, signal);
+        const u = await sharedAccountLimits(a.id, signal);
         const remaining = u.limits.length ? Math.min(...u.limits.map((l) => l.remaining)) : 100;
         const resetAt = Math.min(...u.limits.map((l) => l.resetsAt ?? Number.MAX_SAFE_INTEGER));
         return { a, remaining, resetAt };
@@ -391,6 +394,7 @@ export async function disconnect(id: string) {
   const kind = accounts.get(id)?.kind;
   accounts.delete(id);
   accountCooldowns.delete(id);
+  usageReads.delete(id);
   antigravityCatalogs.delete(id);
   if (kind && !enabledOfKind(kind).length) rrCursor.delete(kind);
   const context = ctx;
@@ -1073,7 +1077,9 @@ async function quotaOperation<T>(label: string, parent: AbortSignal | undefined,
 async function quotaJson(response: Response, label: string, signal?: AbortSignal): Promise<any> {
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    throw new Error(`${label} HTTP ${response.status}`);
+    const retry = response.headers.get("retry-after");
+    const retryAfterMs = retry ? (Number.isFinite(Number(retry)) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : NaN;
+    throw Object.assign(new Error(`${label} HTTP ${response.status}`), retryAfterMs > 0 ? { retryAfterMs } : {});
   }
   try {
     const data: unknown = await waitForAccount(response.json(), signal);
@@ -1113,6 +1119,34 @@ export async function getAccountLimits(id: string, signal?: AbortSignal): Promis
   });
 }
 
+/** Below the quota guard's check interval, so each guard check still sees a new reading. */
+const USAGE_TTL_MS = 45_000;
+const USAGE_BACKOFF_MS = 60_000;
+const USAGE_BACKOFF_MAX_MS = 15 * 60_000;
+const USAGE_RETRY_AFTER_MAX_MS = 60 * 60_000;
+
+/**
+ * Account usage for automatic callers (quota guard, 429 waits, balancing).
+ * Concurrent agents share one request per account and its result; failures are
+ * shared too and back off, so a throttled endpoint is left alone to recover.
+ * User-initiated refreshes call `getAccountLimits` directly.
+ */
+function sharedAccountLimits(id: string, signal?: AbortSignal): Promise<OAuthUsage> {
+  const previous = usageReads.get(id);
+  if (previous && Date.now() < previous.until) return waitForAccount(previous.work, signal);
+  // No caller's signal reaches the shared request: one agent stopping must not fail the others.
+  const read: UsageRead = { work: getAccountLimits(id), until: Number.POSITIVE_INFINITY, failures: previous?.failures ?? 0 };
+  usageReads.set(id, read);
+  read.work.then(
+    () => { read.failures = 0; read.until = Date.now() + USAGE_TTL_MS; },
+    (error: { retryAfterMs?: number } | undefined) => {
+      const backoff = Math.min(USAGE_BACKOFF_MS * 2 ** read.failures++, USAGE_BACKOFF_MAX_MS);
+      read.until = Date.now() + Math.max(backoff, Math.min(error?.retryAfterMs ?? 0, USAGE_RETRY_AFTER_MAX_MS));
+    },
+  );
+  return waitForAccount(read.work, signal);
+}
+
 /** Fetch quota windows for enabled accounts of a provider kind (earliest-unblocking account wins). */
 export async function getOAuthQuotaLimits(kind: OAuthKind, signal?: AbortSignal, accountId?: string): Promise<OAuthLimit[]> {
   if (!supportsOAuthQuota(kind)) return [];
@@ -1120,7 +1154,7 @@ export async function getOAuthQuotaLimits(kind: OAuthKind, signal?: AbortSignal,
   if (!pool.length) return [];
   const results = await Promise.all(pool.map(async (acc) => {
     try {
-      const usage = await getAccountLimits(acc.id, signal);
+      const usage = await sharedAccountLimits(acc.id, signal);
       return usage.limits;
     } catch {
       return [];
@@ -1232,6 +1266,9 @@ export async function consumeCodexResetCredit(id: string, signal?: AbortSignal):
     const failure = new Error(`${error instanceof Error ? error.message : "Codex reset credit failed"}. The request may have consumed a credit. Refresh usage before trying again.`);
     failure.name = error instanceof Error ? error.name : "Error";
     throw failure;
+  } finally {
+    // A reading from before the reset would still report the old window.
+    if (dispatched) usageReads.delete(id);
   }
 }
 

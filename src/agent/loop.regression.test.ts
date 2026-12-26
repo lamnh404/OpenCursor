@@ -2080,6 +2080,29 @@ describe("batch ordering and abort registration", () => {
       expect(checkpoints(events).map(event => event.status)).toEqual(["running", "done"]);
     });
 
+    it("checks the quota from the parent only and signals a running subagent", async () => {
+      const guard = new QuotaGuard({ percent: 2, intervalMs: 20, fetchLimits: async () => [{ label: "Session (5h)", remaining: low ? 1 : 50, limit: 100, resetsAt: Date.now() + 60_000 }] });
+      let low = false;
+      let pokesFromChild = 0;
+      const contextState: State = {};
+      await run([
+        toolTurn(call("Task", { prompt: "Inspect worker.ts", description: "Inspect" }, "child")),
+        async () => {
+          low = true;
+          await vi.waitFor(() => expect(guard.tripped).toBeDefined());
+          const poke = guard.poke.bind(guard);
+          vi.spyOn(guard, "poke").mockImplementation(now => { if (contextState.agents?.[0]?.status === "running") pokesFromChild++; poke(now); });
+          guard.unwatch();
+          return toolTurn(call("Read", { path: "worker.ts" }, "child-read"));
+        },
+        answer("## Goal\nInspect worker.ts"),
+        answer("## Goal\nParent work"),
+      ], { quotaGuard: guard, checkpointDir: await tempDir(), contextState, waitForQuotaReset: vi.fn(async () => "timer" as const) });
+      expect(pokesFromChild).toBe(0);
+      expect(contextState.agents?.[0]).toMatchObject({ status: "interrupted", checkpoint: expect.any(String) });
+      expect(contextState.handoff?.reason).toBe("quota-guard");
+    });
+
     it("keeps a subagent on the account that served it", async () => {
       const contextState: State = {};
       await run([

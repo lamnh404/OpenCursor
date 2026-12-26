@@ -46,6 +46,21 @@ describe("QuotaGuard", () => {
     expect(fetchLimits).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps checking on a timer until unwatched", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchLimits = vi.fn(async () => [{ label: "Session", remaining: 50, limit: 100 }]);
+      const guard = new QuotaGuard({ percent: 2, fetchLimits, intervalMs: 60_000 });
+      guard.watch();
+      guard.watch();
+      expect(fetchLimits).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(fetchLimits).toHaveBeenCalledTimes(3);
+      guard.unwatch();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("treats quota endpoint failures as advisory", async () => {
     const guard = new QuotaGuard({ percent: 2, fetchLimits: async () => { throw new Error("offline"); } });
     guard.poke(0);
