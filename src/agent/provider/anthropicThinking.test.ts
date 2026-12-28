@@ -47,9 +47,10 @@ describe("signed Anthropic thinking", () => {
     expect(thinking!.prefix).toMatch(/^[a-f0-9]{64}$/);
   });
 
-  it("never keeps thinking from a response cut off by max_tokens or refused", () => {
+  it("never keeps thinking from a response cut off by max_tokens, refused, or failed schema enforcement", () => {
     expect(round([{ kind: "user", text: "Go" }], responseEvents, "max_tokens").thinking).toBeUndefined();
     expect(round([{ kind: "user", text: "Go" }], responseEvents, "refusal").thinking).toBeUndefined();
+    expect(round([{ kind: "user", text: "Go" }], responseEvents, "schema_enforcement_failed").thinking).toBeUndefined();
     const unsigned = responseEvents.filter((e: any) => e.delta?.type !== "signature_delta");
     expect(round([{ kind: "user", text: "Go" }], unsigned).thinking).toBeUndefined();
   });

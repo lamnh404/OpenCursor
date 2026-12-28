@@ -7,6 +7,8 @@
  * Licensed under the MIT License. See LICENSE file in the project root.
  */
 
+import { noteStreamActivity } from "./deadlines";
+
 /** Decode SSE records, including a final record without a trailing newline. */
 export async function* sseData(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<string> {
   const decoder = new TextDecoder();
@@ -15,6 +17,7 @@ export async function* sseData(reader: ReadableStreamDefaultReader<Uint8Array>):
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      if (value?.length) noteStreamActivity();
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       if (done && buffer && !buffer.endsWith("\n")) buffer += "\n";
       // Walk the lines with a cursor and drop the consumed prefix once per read,

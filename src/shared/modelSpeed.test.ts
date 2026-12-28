@@ -38,6 +38,8 @@ describe("fast mode capabilities", () => {
     ["gpt-6-astra-custom", "openai"], ["ft:gpt-6-astra:custom", "openai"],
     ["claude-opus-4-6", "anthropic"], ["claude-sonnet-5", "claude-code"],
     ["claude-opus-5-50", "anthropic"],
+    ["claude-opus-5-6", "anthropic"], ["claude-opus-5-6", "claude-code"],
+    ["claude-sonnet-5-6", "anthropic"], ["claude-sonnet-5-6", "claude-code"],
     ["claude-sonnet-5-5", "anthropic"], ["claude-haiku-5-5", "claude-code"],
     ["gpt-6.1-sol-custom", "openai"], ["gpt-6.1-luna", "openai"],
   ])("excludes unsupported %s through %s", (model, kind) => {

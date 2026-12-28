@@ -252,6 +252,22 @@ describe("transcript resource usage", () => {
     expect(bubbleReads).toBe(0);
   });
 
+  it("keeps a long user message collapsible after expanding it mid-run", () => {
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("bubble") && !this.classList.contains("expanded") ? 400 : 0;
+    });
+    initial();
+    const bubble = () => container.querySelector<HTMLElement>(".msg.user .bubble")!;
+    const toggle = () => container.querySelector<HTMLButtonElement>(".bubble-expand");
+    expect(toggle()?.textContent).toContain("Show more");
+    act(() => bubble().click());
+    expect(bubble().classList.contains("expanded")).toBe(true);
+    expect(toggle()?.textContent).toContain("Show less");
+    act(() => toggle()!.click());
+    expect(bubble().classList.contains("expanded")).toBe(false);
+    expect(toggle()?.textContent).toContain("Show more");
+  });
+
   it("updates only the trailing markdown block of a streaming response", async () => {
     initial({ turns: [{ role: "user", text: "Explain" }] });
     message({ type: "agentEvent", convId: "A", event: { type: "text-delta", text: "First **paragraph**.\n\nSecond" } });
@@ -1066,6 +1082,27 @@ describe("production chat application lifecycle", () => {
     });
     expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeQuotaWait" });
     vi.useRealTimers();
+  });
+
+  it("offers Resume on the failure that ended the last turn, and only there", () => {
+    const error = () => ({ kind: "error", message: "Provider stream stalled before completion." });
+    initial({ runningConvIds: [], turns: [
+      { role: "user", text: "First" }, { role: "assistant", blocks: [error()] },
+      { role: "user", text: "Second" }, { role: "assistant", blocks: [error(), { kind: "text", text: "Recovered" }, error()] },
+    ] });
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".error-resume-btn");
+    expect(container.querySelectorAll(".error-card").length).toBeGreaterThan(1);
+    expect(buttons).toHaveLength(1);
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => buttons[0].click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeCheckpoint" });
+    expect(buttons[0].disabled).toBe(true);
+  });
+
+  it("hides Resume on a failure while the conversation is running", () => {
+    initial({ runningConvIds: ["A"], turns: [{ role: "user", text: "First" }, { role: "assistant", blocks: [{ kind: "error", message: "stalled" }] }] });
+    expect(container.querySelector(".error-card")).not.toBeNull();
+    expect(container.querySelector(".error-resume-btn")).toBeNull();
   });
 
   it("lets the user pick a replacement model on a 429 quota wait card and sends it with resumeQuotaWait", () => {

@@ -91,7 +91,7 @@ export class AnthropicThinkingCollector {
    * thinking is refused as reasoning extraction.
    */
   finish(stopReason: string, replay: AnthropicThinkingReplay | undefined, prefix: string | undefined): AnthropicThinking | undefined {
-    if (!replay || !prefix || stopReason === "max_tokens" || stopReason === "refusal" || stopReason === "model_context_window_exceeded") return undefined;
+    if (!replay || !prefix || stopReason === "max_tokens" || stopReason === "refusal" || stopReason === "model_context_window_exceeded" || stopReason === "schema_enforcement_failed") return undefined;
     const content = [...this.blocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block)
       .filter((block) => block.type !== "text" || block.text);
     const signed = content.filter((block) => SIGNED.has(block.type));

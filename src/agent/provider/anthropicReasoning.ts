@@ -27,8 +27,7 @@ const ANTHROPIC_DISABLE_NEEDS_LOW_EFFORT = /claude-(opus-5|haiku-5)/i;
  * https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5 */
 const ANTHROPIC_BETWEEN_TOOLS = /claude-sonnet-5-5/i;
 /** Opus 5.6/5.5 / Sonnet 5.6 / Fable 5 / Mythos: thinking is always on; disabled returns 400.
- * https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5
- * https://platform.claude.com/docs/en/models/opus-5-6/overview
+ * https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6
  * https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6 */
 const ANTHROPIC_NO_DISABLE = /claude-(opus-5-[56]|sonnet-5-6|fable-5|mythos)/i;
 /**

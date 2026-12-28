@@ -22,7 +22,7 @@ import { providerApiKeyPool, type ApiKeyPool } from "../agent/provider/apiKeyPoo
 import { OAUTH_KINDS, isOAuthProviderKind } from "../shared/oauthProviders";
 import { PROVIDER_PRESETS } from "../shared/providerCatalog";
 import { renderWebviewHtml, webviewResourceRoots } from "./webviewHtml";
-import { ConversationStore, capRunEvents, titleFromText } from "../stores/conversationStore";
+import { ConversationStore, capRunEvents, titleFromText, type Conversation } from "../stores/conversationStore";
 import { applyModelOutputEdit, type ModelOutputEdit } from "./sidebar/modelOutputEdit";
 import * as os from "node:os";
 import { FeatureStore, MODEL_CATALOG, kindMatches, optionsToParams, parseContextLabel, providerEnabled, type ModelDef, type ModelOption, type ProviderConfig } from "../stores/featureStore";
@@ -38,7 +38,8 @@ import { findWorkspaceRoot, getWorkspaceRoot, safePath, withWorkspaceRoot } from
 import { agentTouchedPaths } from "../shared/touchedPaths";
 import { allPersonas, getPersona } from "../agent/personas";
 import { pendingChanges, computeHunks } from "../stores/pendingChanges";
-import { applyEvent, closeTrailingThinking, dropOpenCheckpoints, forceSettleOpenWork, parseMentionTokens, reopenInterruptedWorkForResume, renderMentionTokens, setQuestionAnswers, turnsToTranscript, type AgentEvent as SharedAgentEvent, type Turn } from "../shared/turns";
+import { applyEvent, closeTrailingThinking, dropOpenCheckpoints, forceSettleOpenWork, parseMentionTokens, reopenInterruptedWorkForResume, renderMentionTokens, setQuestionAnswers, turnsToTranscript, type AgentEvent as SharedAgentEvent, type CheckpointBlock, type Turn } from "../shared/turns";
+import type { ContextState } from "../agent/contextState";
 import { resolveFileIcon, invalidateFileIconCache } from "./fileIcons";
 import {
   searchFilesAndFolders, searchCommits, searchDocSources, searchTerminals,
@@ -670,7 +671,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         case "forkConversation": {
           const live = this._sessions.get(data.id);
           if (live) throw new Error("Wait for the active run to finish before forking its conversation.");
-          const fork = await this._store.fork(data.id);
+          const fork = await this._store.fork(data.id, this._forkSnapshot(data.id, data.atIndex));
           await this._selectConversation(fork.id);
           break;
         }
@@ -970,6 +971,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           break;
         case "createCheckpoint":
           void this.createCheckpoint(typeof data.convId === "string" ? data.convId : undefined);
+          break;
+        case "setCheckpointDisabled":
+          void this._setCheckpointDisabled(typeof data.convId === "string" ? data.convId : undefined, data.path, data.disabled === true)
+            .catch(error => logError("checkpoint.disable", error));
           break;
         case "subagentCheckpointDecision":
           void this._resolveSubagentCheckpoint(typeof data.convId === "string" ? data.convId : undefined, data.id, {
@@ -1445,6 +1450,21 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     return { turns, steps: conv.steps.slice(0, cut) };
   }
 
+  /**
+   * History for a fork that ends with the response at `turnIndex`, or undefined
+   * to fork everything. The cut lands on the next user message so the fork keeps
+   * the whole response even when it spans several assistant turns.
+   */
+  private _forkSnapshot(convId: string, turnIndex: unknown): Pick<Conversation, "turns" | "steps" | "contextState" | "usedTokens"> | undefined {
+    const conv = this._store.get(convId);
+    if (!conv || typeof turnIndex !== "number" || !Number.isInteger(turnIndex) || turnIndex < 0 || turnIndex >= conv.turns.length) return undefined;
+    const next = conv.turns.findIndex((turn, index) => index > turnIndex && turn.role === "user");
+    if (next === -1) return undefined;
+    const { turns, steps } = this._truncated(conv, next);
+    // Collaborators, checkpoints and cache timing belong to the original; only still-valid compactions carry over.
+    return { turns, steps, contextState: truncateContext(steps, conv.contextState), usedTokens: undefined };
+  }
+
   private async _truncateConversation(convId: string, turnIndex: number) {
     const conv = this._store.get(convId);
     if (!conv) return;
@@ -1480,7 +1500,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
    * Like editing any earlier message, everything after it leaves the tab: the newer
    * continuations are archived (recoverable from History) and the tab switches to `convId`.
    */
-  private async _editPrevious(data: { fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; mode?: string; revertFiles?: boolean; restore?: boolean }) {
+  private async _editPrevious(data: { fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; account?: string; mode?: string; revertFiles?: boolean; restore?: boolean }) {
     const later: string[] = [];
     for (let id: string | undefined = data.fromConvId; id && id !== data.convId; id = this._store.getMetadata(id)?.continuedFrom) {
       if (later.includes(id)) break;
@@ -1497,6 +1517,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     if (data.restore) {
       if (data.revertFiles) await pendingChanges.rejectAll({ conversationId: data.convId, fromTurnIndex: data.fromIndex });
       await this._truncateConversation(data.convId, data.fromIndex);
+    } else {
+      // The account chosen in the edit composer was pinned on the chat being left, so carry it to the resent one.
+      const account = this._accountChoice(data.account);
+      if (account !== undefined) await this._setConversationAccount(data.convId, account, false);
     }
     this._view?.webview.postMessage({ type: "conversationRedirected", from: data.fromConvId, to: data.convId, fromTurns: this._turnsFor(data.fromConvId) });
     await this._selectConversation(data.convId);
@@ -2167,6 +2191,19 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (decision.choice !== "checkpoint" || kind === "switch-failed") return;
+    if (kind === "manual") {
+      const live = this._sessions.get(id);
+      if (live) {
+        // A stop already under way (e.g. an account switch) is left alone.
+        if (!live.stopSignal.requested) {
+          live.manualCheckpoint = { model: decision.model, account: decision.account };
+          live.stopSignal.requested = "manual";
+          live.stopSignal.hostWrites = true;
+        }
+        release();
+        return;
+      }
+    }
 
     entry.busy = true;
     let record: CheckpointRecord | undefined;
@@ -2174,6 +2211,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       record = await this._writeCheckpointNow(id, forced
         // The writer is not pinned back to the failing account; on Auto it may still be chosen once it recovers.
         ? { reason: "account-switch", model: decision.model ?? entry.prompt.model, account: decision.account, duringRun: true }
+        // On a warm cache an unpicked writer stays on the model and account that hold it.
+        : kind === "manual" && entry.prompt.warm ? { reason: "manual", model: decision.model, account: decision.account }
         // The model shown on the card is the one that writes, picked or not.
         : { reason: kind === "cold-send" ? "idle" : "manual", model: decision.model ?? entry.prompt.model, account: decision.account });
     } catch (error) {
@@ -2246,30 +2285,77 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     await this._writeCheckpointNow(convId, { reason: "idle" });
   }
 
-  /** Stop a running conversation at its next boundary with a checkpoint, or write one now for an idle conversation. */
+  /**
+   * Ask which model and account write a manual checkpoint. Confirming writes it
+   * now for an idle conversation, or stops a running one at its next boundary
+   * and writes it once the run ends.
+   */
   public async createCheckpoint(convId?: string | null): Promise<void> {
     await this._workflowReady;
     const id = convId ?? this._activeId;
     if (!id || this._disposed || this._deleting.has(id) || !this._store.has(id)) return;
+    // A card already open, a write in progress, or a stop already requested: asking again would pay twice.
+    if (this._checkpointPrompts.has(id) || this._checkpointWrites.has(id)) return;
     const live = this._sessions.get(id);
-    if (live) {
-      live.stopSignal.requested ??= "manual";
-      return;
-    }
+    if (live && (live.stopSignal.requested || live.manualCheckpoint)) return;
     const conv = this._store.get(id);
-    const state = conv?.contextState;
-    // Past expiry the write reads the whole history at full price; the user picks who pays for it.
-    if (conv?.steps?.length && state?.lastPromptAt && state.cacheTtlMs && isCacheCold(state.lastPromptAt, state.cacheTtlMs) && !this._checkpointWrites.has(id)) {
-      if (!this._checkpointPrompts.has(id)) this._openCheckpointPrompt(id, { prompt: { kind: "manual", tokens: state.lastPromptTokens ?? stepsTokens(conv.steps),
-        model: this._conversationModelAndMode(conv).selectedModel, account: conv.oauthAccountId ?? "" } });
-      return;
-    }
+    const steps = live ? live.history : conv?.steps;
+    if (!conv || !steps?.length) return;
+    const state = live ? live.contextState : conv.contextState;
+    const cold = !live && !!state?.lastPromptAt && !!state.cacheTtlMs && isCacheCold(state.lastPromptAt, state.cacheTtlMs);
+    // The cache belongs to the model of the last reply, whatever the composer shows now.
+    const lastTurn = [...(live ? live.turns : conv.turns)].reverse().find(turn => turn.role === "user" && !!turn.model);
+    const model = (lastTurn?.role === "user" ? lastTurn.model : undefined) ?? this._conversationModelAndMode(conv).selectedModel;
+    this._openCheckpointPrompt(id, { prompt: {
+      kind: "manual", tokens: state?.lastPromptTokens ?? stepsTokens(steps), model, account: conv.oauthAccountId ?? "",
+      ...(cold ? {} : { warm: true as const }), ...(live ? { running: true as const } : {}),
+    } });
+  }
+
+  private async _writeManualCheckpoint(id: string, writer: { model?: string; account?: string }): Promise<void> {
     try {
-      await this._writeCheckpointNow(id, { reason: "manual" });
+      await this._writeCheckpointNow(id, { reason: "manual", ...writer });
     } catch (error) {
       logError("checkpoint.manual", error, { conversationId: id });
       vscode.window.showErrorMessage(`OpenCursor: The checkpoint could not be written: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  /**
+   * Turn a written checkpoint off (the conversation no longer continues from
+   * it) or back on. Only the box and the conversation's saved checkpoint change;
+   * the file stays.
+   */
+  private async _setCheckpointDisabled(convId: string | undefined, checkpointPath: unknown, disabled: boolean): Promise<void> {
+    const id = convId ?? this._activeId;
+    if (!id || typeof checkpointPath !== "string" || this._deleting.has(id)) return;
+    const live = this._sessions.get(id);
+    const conv = live ? undefined : this._store.get(id);
+    const turns = live ? live.turns : conv?.turns;
+    if (!turns) return;
+    let block: CheckpointBlock | undefined;
+    for (const turn of turns) {
+      if (turn.role !== "assistant") continue;
+      for (const candidate of turn.blocks) if (candidate.kind === "checkpoint" && candidate.status === "done" && candidate.path === checkpointPath) block = candidate;
+    }
+    if (!block) return;
+    const event = { type: "checkpoint-disabled" as const, path: checkpointPath, disabled };
+    const state: ContextState = { ...((live ? live.contextState : conv?.contextState) ?? {}) };
+    if (disabled) {
+      if (state.savedCheckpoint?.path === checkpointPath) state.savedCheckpoint = undefined;
+      if (state.idleCheckpoint?.path === checkpointPath) state.idleCheckpoint = undefined;
+    } else if (block.at !== undefined && (!state.savedCheckpoint || state.savedCheckpoint.at < block.at)) {
+      state.savedCheckpoint = { path: checkpointPath, at: block.at, reason: block.reason };
+    }
+    if (live) {
+      // The run holds this object; update it in place so its own save keeps the change.
+      live.contextState.savedCheckpoint = state.savedCheckpoint;
+      live.contextState.idleCheckpoint = state.idleCheckpoint;
+      live.turns = applyEvent(live.turns, event);
+    } else {
+      await this._store.update(id, { turns: applyEvent(turns, event), contextState: state });
+    }
+    this._view?.webview.postMessage({ type: "agentEvent", convId: id, event });
   }
 
   private _checkpointWrites = new Map<string, Promise<CheckpointRecord | undefined>>();
@@ -3622,8 +3708,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       } finally {
         this._sessions.delete(convId);
         session.resolveDone();
-        // A manual checkpoint requested during the last step found no boundary to stop at; write it now.
-        if (session.stopSignal.requested === "manual" && !contextState.handoff && !session.abort.signal.aborted) void this.createCheckpoint(convId);
+        // A confirmed manual checkpoint is written once the run has stopped, with the writer the user picked.
+        if (session.manualCheckpoint && !contextState.handoff && !session.abort.signal.aborted) void this._writeManualCheckpoint(convId, session.manualCheckpoint);
         if (!contextState.handoff) this._scheduleIdleCheckpoint(convId);
         // Queue-driven runs hand off from the drain loop; direct runs (Continue, resume, edit) here.
         else if (!edit?.runId && !session.abort.signal.aborted) {

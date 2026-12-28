@@ -240,7 +240,7 @@ Include short verbatim snippets only where they save the reader a lookup. No fil
 		name: "Architect",
 		description: "Designs the technical approach, boundaries, data model and an ordered implementation plan. Read-only.",
 		readonly: true,
-		model: "__oauth__:claude-code::claude-opus-5-5",
+		model: "__oauth__:claude-code::claude-opus-5-6",
 		prompt: member(
 			"Software Architect",
 			`
@@ -394,7 +394,7 @@ The implemented markup and styling, plus a report covering:
 		name: "Frontend Developer",
 		description: "Implements client-side components, state, data flow and interactions.",
 		readonly: false,
-		model: "__oauth__:claude-code::claude-sonnet-5-5",
+		model: "__oauth__:claude-code::claude-sonnet-5-6",
 		prompt: member(
 			"Frontend Developer",
 			`
@@ -468,7 +468,7 @@ Working client-side code, plus a report listing:
 		name: "Backend Developer",
 		description: "Implements server-side logic, APIs, persistence and integrations.",
 		readonly: false,
-		model: "__oauth__:claude-code::claude-sonnet-5-5",
+		model: "__oauth__:claude-code::claude-sonnet-5-6",
 		prompt: member(
 			"Backend Developer",
 			`
@@ -543,7 +543,7 @@ Working server-side code, plus a report stating:
 		name: "Database Engineer",
 		description: "Designs schemas, migrations, indexes and query access paths.",
 		readonly: false,
-		model: "__oauth__:claude-code::claude-sonnet-5-5",
+		model: "__oauth__:claude-code::claude-sonnet-5-6",
 		prompt: member(
 			"Database Engineer",
 			`
@@ -758,7 +758,7 @@ New or extended tests that pass, plus a report with:
 		name: "Code Reviewer",
 		description: "Reviews the change for correctness, security and maintainability, defect-first. Read-only.",
 		readonly: true,
-		model: "__oauth__:claude-code::claude-sonnet-5-5",
+		model: "__oauth__:claude-code::claude-sonnet-5-6",
 		prompt: member(
 			"Code Reviewer",
 			`
@@ -827,7 +827,7 @@ If there are no blockers, say so plainly.
 		name: "Security Engineer",
 		description: "Audits the change for exploitable security and privacy risk. Read-only.",
 		readonly: true,
-		model: "__oauth__:claude-code::claude-sonnet-5-5",
+		model: "__oauth__:claude-code::claude-sonnet-5-6",
 		prompt: member(
 			"Security Engineer",
 			`

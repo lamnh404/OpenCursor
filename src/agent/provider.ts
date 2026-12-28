@@ -73,8 +73,8 @@ export { applyAnthropicReasoning, needsContext1mBeta } from "./provider/anthropi
 /** Models that reject temperature / top_p / top_k with a 400. */
 const ANTHROPIC_NO_SAMPLING = /claude-(opus-4-[678]|opus-5|sonnet-4-6|sonnet-5|haiku-5|fable-5|mythos)/i;
 const ANTHROPIC_DEFAULT_THINKING = /claude-(opus-5|sonnet-5|haiku-5|fable-5|mythos)/i;
-/** Sonnet 5.5 rejects forced tool_choice (`any` / `tool`) with a 400. */
-const ANTHROPIC_NO_FORCED_TOOL = /claude-sonnet-5-5/i;
+/** Sonnet 5.5/5.6, Opus 5.5/5.6, Fable and Mythos reject forced tool_choice (`any` / `tool`) with a 400. */
+const ANTHROPIC_NO_FORCED_TOOL = /claude-(?:sonnet-5-[56]|opus-5-[56]|fable-5|mythos)/i;
 
 function applyAnthropicSampling(body: Record<string, unknown>, model: string, s?: SamplingParams) {
   if (!s || ANTHROPIC_NO_SAMPLING.test(model)) return;

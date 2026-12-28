@@ -9,6 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 import { withStreamDeadline } from "./deadlines";
+import { sseData } from "./sse";
 describe("provider stream deadlines", () => {
   it("bounds a hung connection even if the source ignores abort", async () => {
     const source = withStreamDeadline(async function* () { await new Promise(() => {}); yield 1; }, new AbortController().signal, 10, 10);
@@ -27,6 +28,34 @@ describe("provider stream deadlines", () => {
       if (value === 3) await new Promise(resolve => setTimeout(resolve, 60));
     }
     expect(seen).toHaveLength(500);
+  });
+  const pingingStream = (pings: number, finish: boolean) => {
+    const encoder = new TextEncoder();
+    let sent = 0;
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (sent === 0) controller.enqueue(encoder.encode("data: start\n\n"));
+        else if (sent <= pings) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+          controller.enqueue(encoder.encode(": keepalive\n\n"));
+        } else if (finish) {
+          controller.enqueue(encoder.encode("data: end\n\n"));
+          controller.close();
+        }
+        sent++;
+      },
+    });
+  };
+  it("keeps a stream alive while only keepalives arrive", async () => {
+    const source = withStreamDeadline(() => sseData(pingingStream(10, true).getReader()), new AbortController().signal, 1000, 100);
+    const seen: string[] = [];
+    for await (const value of source) seen.push(value);
+    expect(seen).toEqual(["start", "end"]);
+  });
+  it("still bounds a stream that only ever sends keepalives", async () => {
+    const source = withStreamDeadline(() => sseData(pingingStream(Infinity, false).getReader()), new AbortController().signal, 1000, 50);
+    expect((await source.next()).value).toBe("start");
+    await expect(source.next()).rejects.toThrow("stalled");
   });
   it("cancels a blocked read immediately", async () => {
     const abort = new AbortController();

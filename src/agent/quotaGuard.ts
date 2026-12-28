@@ -25,8 +25,9 @@ export interface QuotaGuardTrip {
 }
 
 /**
- * One guard per run tree: the parent and its subagents share it, so they all
- * stop at their next safe boundary once any watched window runs low.
+ * One guard per run tree. Only the main agent checks the quota; `tripped` is
+ * the signal its subagents read, so they all stop at their next safe boundary
+ * once any watched window runs low.
  */
 export class QuotaGuard {
   tripped?: QuotaGuardTrip;
@@ -34,10 +35,25 @@ export class QuotaGuard {
   disarmed = false;
   private lastCheck = Number.NEGATIVE_INFINITY;
   private checking = false;
+  private timer?: ReturnType<typeof setInterval>;
 
   constructor(private readonly options: { percent: number; fetchLimits: () => Promise<OAuthLimit[]>; intervalMs?: number }) {}
 
   get percent(): number { return this.options.percent; }
+
+  /** Keep checking while subagents run: the main agent may be blocked on them and reach no boundary of its own. */
+  watch(): void {
+    this.poke();
+    if (this.timer) return;
+    // Ticks are finer than the interval so timer jitter cannot skip a whole check; `poke` does the throttling.
+    this.timer = setInterval(() => this.poke(), (this.options.intervalMs ?? CHECK_INTERVAL_MS) / 4);
+    this.timer.unref?.();
+  }
+
+  unwatch(): void {
+    clearInterval(this.timer);
+    this.timer = undefined;
+  }
 
   /** Start a background check when due; the result is read at the next boundary. */
   poke(now = Date.now()): void {

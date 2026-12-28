@@ -422,11 +422,6 @@ export const PROVIDER_MODELS: ProviderModelSpec[] = [
     "kind": "claude-code"
   },
   {
-    "id": "claude-sonnet-5-6",
-    "name": "Claude Sonnet 5.6",
-    "kind": "claude-code"
-  },
-  {
     "id": "claude-opus-5-5",
     "name": "Claude Opus 5.5",
     "kind": "claude-code"
@@ -449,6 +444,11 @@ export const PROVIDER_MODELS: ProviderModelSpec[] = [
   {
     "id": "claude-fable-5",
     "name": "Claude Fable 5",
+    "kind": "claude-code"
+  },
+  {
+    "id": "claude-sonnet-5-6",
+    "name": "Claude Sonnet 5.6",
     "kind": "claude-code"
   },
   {

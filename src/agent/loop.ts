@@ -376,7 +376,10 @@ export function describeCompactionFailure(error: unknown, context: { model: stri
 	return lines.join("\n");
 }
 
-const COMPACTION_FALLBACK_MODEL = /(?:^|[:/])claude-sonnet-5[.-]5(?:$|[^\d])/i;
+const COMPACTION_FALLBACK_MODELS = [
+	/(?:^|[:/])claude-sonnet-5[.-]6(?:$|[^\d])/i,
+	/(?:^|[:/])claude-sonnet-5[.-]5(?:$|[^\d])/i,
+];
 
 /** The model tried automatically after the first summary attempt fails. */
 /**
@@ -391,8 +394,12 @@ export function subagentModelChoiceBlock(available: readonly string[] | undefine
 }
 
 export function findCompactionFallbackModel(available: readonly string[] | undefined, failedModel: string): string | undefined {
-	const fallback = available?.find((m) => COMPACTION_FALLBACK_MODEL.test(m));
-	return fallback && fallback.toLowerCase() !== failedModel.toLowerCase() ? fallback : undefined;
+	if (!available?.length) return undefined;
+	for (const pattern of COMPACTION_FALLBACK_MODELS) {
+		const fallback = available.find((m) => pattern.test(m));
+		if (fallback) return fallback.toLowerCase() !== failedModel.toLowerCase() ? fallback : undefined;
+	}
+	return undefined;
 }
 
 export function compactionReasoning(level: string, base?: ModelParams): { modelParams: ModelParams; thinkingLevel: string } {
@@ -724,6 +731,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						"__oauth__:antigravity::gemini-3.8-flash",
 						"__oauth__:antigravity::gemini-3-flash-agent",
 						"__oauth__:antigravity::gemini-3-flash",
+						"__oauth__:claude-code::claude-sonnet-5-6",
 						"__oauth__:claude-code::claude-sonnet-5-5",
 					];
 					for (const fb of geminiFallbacks) {
@@ -1029,8 +1037,10 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			}).finally(() => {
 				collaborator.status = childAC.signal.aborted || childPauseReason ? "interrupted" : childError ? "failed" : "completed";
 				collaborator.result = childReport(); collaborator.updatedAt = Date.now(); activeAgents.delete(childId);
+				if (!activeAgents.size) quotaGuard?.unwatch();
 			});
 			activeAgents.set(childId, { abort: childAC, promise: runP });
+			quotaGuard?.watch();
 			void onHook?.("subagentStart", { subagent: collaborator.title, id: childId });
 			// Background subagents return immediately; they keep streaming via emit.
 			if (taskOpts?.runInBackground) {
@@ -1383,7 +1393,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		if (record && opts.contextState) opts.contextState.savedCheckpoint = record;
 		return;
 	}
-	// One guard per run tree; subagents receive the parent's instance.
+	// One guard per run tree; subagents receive the parent's instance and only read its signal.
 	const quotaGuard = opts.quotaGuard ?? (!isSubagent && (opts.quotaGuardPercent ?? 0) > 0 && !chatOnly
 		? new QuotaGuard({
 			percent: opts.quotaGuardPercent!,
@@ -1611,13 +1621,15 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		 * reach their own boundary, so its checkpoint reflects their final state.
 		 * Callers check the abort signal afterwards.
 		 */
+		const waitForSubagentsToStop = async (notice: string): Promise<void> => {
+			if (isSubagent || (!activeAgents.size && !bgPending())) return;
+			emit({ type: "shell-notify", message: `${notice}: waiting for subagents to save checkpoints…`, tasks: background.activeTasks() });
+			while (bgPending() && !signal.aborted) await awaitPendingBg();
+			await Promise.allSettled([...activeAgents.values()].map(active => active.promise));
+		};
 		const stopAndCheckpoint = async (reason: ContinuationReason, notice: string, options?: { accountId?: string }): Promise<CheckpointRecord | undefined> => {
-			if (!isSubagent && (activeAgents.size || bgPending())) {
-				emit({ type: "shell-notify", message: `${notice}: waiting for subagents to save checkpoints…`, tasks: background.activeTasks() });
-				while (bgPending() && !signal.aborted) await awaitPendingBg();
-				await Promise.allSettled([...activeAgents.values()].map(active => active.promise));
-				if (signal.aborted) return undefined;
-			}
+			await waitForSubagentsToStop(notice);
+			if (signal.aborted) return undefined;
 			emit({ type: "shell-notify", message: `${notice}: saving checkpoint…` });
 			return writeCheckpoint(reason, options);
 		};
@@ -1745,12 +1757,18 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			if (stopSignal.requested && (isSubagent || stopSignal.requested === "manual")) {
 				const requested = stopSignal.requested;
 				const what = requested === "manual" ? "a manual checkpoint" : "an account switch";
-				const record = await stopAndCheckpoint(requested, requested === "manual" ? "Manual checkpoint" : "Account switch");
+				const notice = requested === "manual" ? "Manual checkpoint" : "Account switch";
+				const hostWrites = !isSubagent && requested === "manual" && stopSignal.hostWrites === true;
+				const record = hostWrites ? (await waitForSubagentsToStop(notice), undefined) : await stopAndCheckpoint(requested, notice);
 				// Only the run that owns the request clears it; subagents leave it for their siblings.
-				if (!isSubagent) stopSignal.requested = undefined;
+				if (!isSubagent) { stopSignal.requested = undefined; stopSignal.hostWrites = undefined; }
 				if (signal.aborted) {
 					emitSettled("cancelled");
 					return;
+				}
+				if (hostWrites) {
+					finalText = endWith("Stopped for a manual checkpoint.");
+					break;
 				}
 				if (isSubagent) opts.onQuotaGuardPause?.(record, `stopped for ${what}`, requested);
 				else if (record && opts.contextState) opts.contextState.savedCheckpoint = record;
@@ -1760,7 +1778,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				break;
 			}
 			if (quotaGuard && !quotaGuard.disarmed) {
-				quotaGuard.poke();
+				if (!isSubagent) quotaGuard.poke();
 				if (quotaGuard.tripped) {
 					const stopText = await stopForQuotaGuard(quotaGuard, quotaGuard.tripped);
 					if (signal.aborted) {
@@ -2111,16 +2129,14 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						}
 						const now = Date.now();
 						const currentOauth = oauthKind;
-						let resumeAt = await resolveQuotaResumeAt({
+						// A 429 right after waking means the advertised reset has not taken effect
+						// yet; the provider's new estimate is unreliable, so retry every minute
+						// without asking the quota endpoint.
+						const resumeAt = quotaWoke ? now + DEFAULT_QUOTA_BACKOFF_MS : await resolveQuotaResumeAt({
 							error: err,
 							now,
 							fetchLimits: currentOauth ? () => getOAuthQuotaLimits(currentOauth, signal, pinnedAccountFor(currentOauth)) : undefined,
 						});
-						// A 429 right after waking means the advertised reset has not taken effect
-						// yet; the provider's new estimate is unreliable, so poll every minute.
-						if (quotaWoke) {
-							resumeAt = Date.now() + DEFAULT_QUOTA_BACKOFF_MS;
-						}
 						const errorMsg = err instanceof Error ? err.message : String(err);
 						emit({
 							type: "retry",

@@ -46,6 +46,7 @@ export type AgentEvent =
   | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string; guard?: QuotaGuardNotice }
   | { type: "compaction"; status: "running" | "done" | "failed"; summary?: string; model?: string; thinkingLevel?: string; error?: string; paused?: boolean }
   | { type: "checkpoint"; status: "running" | "done" | "failed" | "aborted"; reason: ContinuationReason; path?: string; at?: number; error?: string }
+  | { type: "checkpoint-disabled"; path: string; disabled: boolean }
   | { type: "max-steps"; steps: number }
   | { type: "error"; message: string };
 
@@ -133,6 +134,8 @@ export interface CheckpointBlock {
   path?: string;
   at?: number;
   error?: string;
+  /** The user turned this checkpoint off: the conversation will not continue from it. */
+  disabled?: true;
 }
 /** Where a resumed subagent picked up again; earlier blocks are its past work. */
 export interface ResumeBlock {
@@ -691,6 +694,18 @@ export function applyEvent(turns: Turn[], ev: AgentEvent): Turn[] {
       else turn.blocks.push(block);
     }
     return last?.role === "assistant" ? [...turns.slice(0, -1), turn] : [...turns, turn];
+  }
+
+  if (ev.type === "checkpoint-disabled") {
+    const matches = (block: AssistantBlock) => block.kind === "checkpoint" && block.status === "done" && block.path === ev.path;
+    return turns.map(turn => turn.role !== "assistant" || !turn.blocks.some(matches) ? turn : {
+      ...turn,
+      blocks: turn.blocks.map(block => {
+        if (!matches(block) || block.kind !== "checkpoint") return block;
+        const { disabled: _drop, ...rest } = block;
+        return ev.disabled ? { ...rest, disabled: true as const } : rest;
+      }),
+    });
   }
 
   if (ev.type === "max-steps") {

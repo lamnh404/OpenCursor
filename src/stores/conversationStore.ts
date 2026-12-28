@@ -521,14 +521,15 @@ export class ConversationStore {
     await this.setWorkspaceState(ui);
   }
 
-  async fork(id: string): Promise<Conversation> {
+  /** Copy a conversation; `snapshot` replaces its history to fork from an earlier point. */
+  async fork(id: string, snapshot?: Pick<Conversation, "turns" | "steps" | "contextState" | "usedTokens">): Promise<Conversation> {
     const original = this.get(id);
     if (!original) throw new Error("Conversation no longer exists.");
     const copy = await this.create(original.personaId);
     const list = [...this.cache.conversations];
     const index = list.findIndex((c) => c.id === copy.id);
     const fork: Conversation = {
-      ...original, id: copy.id, title: `${original.title} (fork)`,
+      ...original, ...(snapshot ? structuredClone(snapshot) : {}), id: copy.id, title: `${original.title} (fork)`,
       createdAt: copy.createdAt, updatedAt: copy.createdAt, forkedFrom: id,
       archivedAt: undefined, queue: [], runEvents: [], goal: undefined, steeringQueue: [], steering: [],
     };

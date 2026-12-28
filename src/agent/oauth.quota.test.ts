@@ -144,6 +144,53 @@ describe("bounded OAuth quota operations", () => {
   });
 });
 
+describe("shared quota readings", () => {
+  const usage = () => Response.json({ rate_limit: { primary_window: { used_percent: 25 } } });
+
+  it("sends one request for concurrent agents and reuses it briefly", async () => {
+    await seed();
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => usage()); vi.stubGlobal("fetch", fetchMock);
+    const results = await Promise.all(Array.from({ length: 8 }, () => getOAuthQuotaLimits("codex")));
+    expect(results.every(limits => limits[0].remaining === 75)).toBe(true);
+    await getOAuthQuotaLimits("codex");
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(45_000);
+    await getOAuthQuotaLimits("codex");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not fail other agents when one stops waiting", async () => {
+    await seed();
+    let release!: (value: Response) => void;
+    const fetchMock = vi.fn(() => new Promise<Response>(resolve => { release = resolve; })); vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    const stopped = getOAuthQuotaLimits("codex", controller.signal);
+    const other = getOAuthQuotaLimits("codex");
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    controller.abort();
+    await expect(stopped).resolves.toEqual([]);
+    release(usage());
+    await expect(other).resolves.toMatchObject([{ remaining: 75 }]);
+  });
+
+  it("backs off after a 429, doubling and honoring Retry-After", async () => {
+    await seed();
+    vi.useFakeTimers();
+    let headers: Record<string, string> = {};
+    const fetchMock = vi.fn(async () => new Response("slow down", { status: 429, headers })); vi.stubGlobal("fetch", fetchMock);
+    const callsAfter = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); await getOAuthQuotaLimits("codex"); return fetchMock.mock.calls.length; };
+    expect(await callsAfter(0)).toBe(1);
+    expect(await callsAfter(59_000)).toBe(1);
+    expect(await callsAfter(1_000)).toBe(2);
+    headers = { "retry-after": "600" };
+    expect(await callsAfter(119_000)).toBe(2);
+    expect(await callsAfter(1_000)).toBe(3);
+    expect(await callsAfter(599_000)).toBe(3);
+    expect(await callsAfter(1_000)).toBe(4);
+  });
+});
+
 describe("Codex reset credit is sent once", () => {
   it("keeps the existing endpoint, method, account header, and redemption body", async () => {
     const account = await seed();

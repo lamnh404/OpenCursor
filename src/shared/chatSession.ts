@@ -59,6 +59,10 @@ export interface CheckpointPrompt {
   model: string;
   account: string;
   error?: string;
+  /** Manual only: the cache is still warm, so writing reads it at the cached price. */
+  warm?: true;
+  /** Manual only: the conversation is running; it stops after the current step and then writes. */
+  running?: true;
 }
 
 /**

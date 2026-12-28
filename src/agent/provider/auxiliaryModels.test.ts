@@ -37,7 +37,7 @@ describe("flagship auxiliary requests", () => {
     expect(events).toContainEqual({ type: "text-delta", text: "Done" });
   });
 
-  it.each(["claude-fable-5-1", "claude-opus-5", "claude-sonnet-5"])("generates titles with supported thinking and no forced tool on %s", async (model) => {
+  it.each(["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-1", "claude-opus-5", "claude-sonnet-5"])("generates titles with supported thinking and no forced tool on %s", async (model) => {
     const fetch = vi.fn(async () => sse(
       { type: "message_start", message: { usage: { input_tokens: 20 } } },
       { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Considering the topic" } },
@@ -52,7 +52,7 @@ describe("flagship auxiliary requests", () => {
     expect(body).toMatchObject({ stream: true, max_tokens: 4096, output_config: { effort: "low" } });
     expect(body.tools).toBeUndefined();
     expect(body.tool_choice).toBeUndefined();
-    expect(body.thinking.type).toBe(model.includes("fable") ? "adaptive" : "disabled");
+    expect(body.thinking.type).toBe(model.includes("fable") || model.endsWith("5-6") ? "adaptive" : "disabled");
     expect(onUsage.mock.calls.reduce((total, [event]) => total + (event.completionTokens ?? 0), 0)).toBe(8);
   });
 

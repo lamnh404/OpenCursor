@@ -329,11 +329,12 @@ const MentionText = React.memo(function MentionText({ text }: { text: string }) 
 /** User message bubble that flags content overflowing its clamp height. It
  *  measures when its message changes or it resizes, instead of forcing a
  *  layout read for every user message on every streaming frame. */
-function ClampedBubble({ measureKey, className, ...props }: React.ComponentProps<"div"> & { measureKey: unknown }) {
+function ClampedBubble({ measureKey, className, expanded, onExpandedChange, ...props }: React.ComponentProps<"div"> & {
+  measureKey: unknown; expanded: boolean; onExpandedChange: React.Dispatch<React.SetStateAction<boolean>>;
+}) {
   const ref = React.useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = React.useState(false);
-  const [expanded, setExpanded] = React.useState(false);
-  React.useLayoutEffect(() => { setExpanded(false); }, [measureKey]);
+  React.useLayoutEffect(() => { onExpandedChange(false); }, [measureKey, onExpandedChange]);
   React.useLayoutEffect(() => {
     const element = ref.current;
     if (!element || expanded) return;
@@ -348,7 +349,7 @@ function ClampedBubble({ measureKey, className, ...props }: React.ComponentProps
     <div ref={ref} className={classes} {...props} />
     {overflowing && (
       <button type="button" className="bubble-expand" aria-expanded={expanded}
-        onClick={(event) => { event.stopPropagation(); setExpanded(value => !value); }}>
+        onClick={(event) => { event.stopPropagation(); onExpandedChange(value => !value); }}>
         <Icon name={expanded ? "chevU" : "chevD"} size={12} /> {expanded ? "Show less" : "Show more"}
       </button>
     )}
@@ -393,11 +394,17 @@ function ResumeDivider({ block }: { block: AssistantBlock & { kind: "resume" } }
   );
 }
 
+/** Conversation whose own checkpoint boxes can be turned off; absent for earlier, read-only transcripts. */
+const CheckpointOwnerContext = React.createContext<string | undefined>(undefined);
+
 /** A continuation checkpoint for this conversation: being written, written, or failed. */
 function CheckpointBox({ block }: { block: AssistantBlock & { kind: "checkpoint" } }) {
-  const label = block.status === "running" ? "Creating checkpoint…" : block.status === "done" ? "Checkpoint created" : "Checkpoint failed";
+  const owner = React.useContext(CheckpointOwnerContext);
+  const disabled = block.status === "done" && !!block.disabled;
+  const label = block.status === "running" ? "Creating checkpoint…" : block.status === "failed" ? "Checkpoint failed" : disabled ? "Checkpoint disabled" : "Checkpoint created";
+  const toggle = owner && block.path ? () => post({ type: "setCheckpointDisabled", convId: owner, path: block.path!, disabled: !disabled }) : undefined;
   return (
-    <div className={`checkpoint-box${block.status === "failed" ? " failed" : ""}`} role="status">
+    <div className={`checkpoint-box${block.status === "failed" ? " failed" : ""}${disabled ? " disabled" : ""}`} role="status">
       <div className="checkpoint-box-label">
         <Icon name={block.status === "failed" ? "shieldWarning" : "history"} size={14} />
         <strong>{label}</strong>
@@ -407,6 +414,10 @@ function CheckpointBox({ block }: { block: AssistantBlock & { kind: "checkpoint"
         <div className="checkpoint-box-sub">
           {block.at !== undefined && <span>{new Date(block.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
           {block.path && <button type="button" className="link-btn" title={block.path} onClick={() => post({ type: "openCheckpoint", path: block.path! })}>Open checkpoint</button>}
+          {toggle && <button type="button" className="link-btn" onClick={toggle}
+            title={disabled ? "Let the conversation continue from this checkpoint again" : "Do not continue the conversation from this checkpoint"}>
+            {disabled ? "Enable" : "Disable"}
+          </button>}
         </div>
       )}
       {block.status === "failed" && block.error && <div className="checkpoint-box-sub">{block.error}</div>}
@@ -440,6 +451,7 @@ interface PreviousActions {
   onResend: (convId: string, index: number, turn: UserTurn) => void;
   onRevert: (convId: string, index: number, turn: UserTurn) => void;
   onRetry: (convId: string, index: number) => void;
+  onFork: (convId: string, index: number) => void;
   renderEditor: (convId: string, index: number, turn: UserTurn) => React.ReactNode;
   onPreviewImage: (images: Attachment[], id: string) => void;
   onReply: (text: string) => void;
@@ -464,7 +476,8 @@ function PreviousTranscript({ previous, actions }: { previous: PreviousConversat
           ) : (
             <AssistantMessage key={index} turn={turn} index={index} isRunning={actions.isRunning} running={false}
               approvals={NO_CALL_APPROVALS} taskApprovals={NO_TASK_APPROVALS}
-              onRetry={group[0].turn.role === "user" ? () => actions.onRetry(conv.id, index) : undefined} onReply={actions.onReply} />
+              onRetry={group[0].turn.role === "user" ? () => actions.onRetry(conv.id, index) : undefined}
+              onFork={index === group[group.length - 1].index ? () => actions.onFork(conv.id, index) : undefined} onReply={actions.onReply} />
           ))}
         </div>
       )))}
@@ -477,6 +490,8 @@ const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, on
   onEdit: (index: number, turn: UserTurn) => void; onResend: (index: number, turn: UserTurn) => void;
   onRevert: (index: number, turn: UserTurn) => void; onPreviewImage: (images: Attachment[], id: string) => void;
 }) {
+  // Editing is blocked during a run, so the click expands the clamped message instead.
+  const [expanded, setExpanded] = React.useState(false);
   return (
     <>
     {turn.continuation && <ContinuationDivider continuation={turn.continuation} />}
@@ -484,6 +499,8 @@ const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, on
       <ClampedBubble
         measureKey={turn}
         className="bubble"
+        expanded={expanded}
+        onExpandedChange={setExpanded}
         role="button"
         tabIndex={0}
         onKeyDown={(event) => {
@@ -491,9 +508,9 @@ const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, on
             event.preventDefault(); event.currentTarget.click();
           }
         }}
-        onClick={() => onEdit(index, turn)}
-        aria-disabled={isRunning || undefined}
-        title={isRunning ? "User message" : "Click to edit & resend"}
+        onClick={() => { if (isRunning) setExpanded(open => !open); else onEdit(index, turn); }}
+        aria-expanded={isRunning ? expanded : undefined}
+        title={isRunning ? (expanded ? "Click to collapse" : "Click to expand") : "Click to edit & resend"}
       >
         {turn.attachments && turn.attachments.length > 0 && (
           <div className="msg-attachments">
@@ -527,11 +544,12 @@ const UserMessage = React.memo(function UserMessage({ turn, index, isRunning, on
 });
 
 /** An assistant response with its actions; memoized like {@link UserMessage}. */
-const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isRunning, running, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals, onRetry, onReply }: {
-  turn: AssistantTurn; index: number; isRunning: boolean; running: boolean; phase?: string; waitingTasks?: WaitingTask[];
+const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isRunning, running, canResume, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals, onRetry, onReply, onFork }: {
+  turn: AssistantTurn; index: number; isRunning: boolean; running: boolean; canResume?: boolean; phase?: string; waitingTasks?: WaitingTask[];
   onImplement?: (path: string) => void; onOpenSubagent?: (callId: string) => void;
   approvals: Record<string, ApprovalRequestInfo>; taskApprovals: Record<string, ApprovalRequestInfo[]>;
   onRetry?: (index: number) => void; onReply: (text: string) => void;
+  onFork?: (index: number) => void;
 }) {
   const bubbleRef = React.useRef<HTMLDivElement>(null);
   const [selection, setSelection] = React.useState<{ text: string; top: number; left: number } | null>(null);
@@ -616,7 +634,7 @@ const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isR
         <Icon name="bot" /> Agent
       </div>
       <div className="bubble" ref={bubbleRef}>
-        <AssistantContent turn={turn} turnIndex={index} running={running} phase={phase} waitingTasks={waitingTasks}
+        <AssistantContent turn={turn} turnIndex={index} running={running} canResume={canResume} phase={phase} waitingTasks={waitingTasks}
           onImplement={onImplement} onOpenSubagent={onOpenSubagent} approvals={approvals} taskApprovals={taskApprovals} />
       </div>
       {selection && createPortal(<button ref={replyRef} type="button" className="selection-reply" aria-label="Reply to selection"
@@ -625,7 +643,8 @@ const AssistantMessage = React.memo(function AssistantMessage({ turn, index, isR
         <Icon name="chat" size={14} /> Reply
       </button>, document.body)}
       <MessageActions variant="assistant" text={responseText(turn.blocks)} disabled={isRunning}
-        onRetry={onRetry ? () => onRetry(index) : undefined} />
+        onRetry={onRetry ? () => onRetry(index) : undefined}
+        onFork={onFork ? () => onFork(index) : undefined} />
     </div>
   );
 });
@@ -844,7 +863,17 @@ function formatQuotaCountdown(remainingMs: number): string {
   return parts.join(" ");
 }
 
-function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?: string; defaultModel?: string }) {
+/** The failure that ended this turn, unless later work shows the run already moved past it. */
+function endingError(turn: AssistantTurn): AssistantBlock | undefined {
+  for (let i = turn.blocks.length - 1; i >= 0; i--) {
+    const block = turn.blocks[i];
+    if (block.kind === "error") return block.retrying ? undefined : block;
+    if (block.kind !== "verification" && block.kind !== "checkpoint") return undefined;
+  }
+  return undefined;
+}
+
+function ErrorCard({ block, callId, defaultModel, canResume = false }: { block: ErrorBlock; callId?: string; defaultModel?: string; canResume?: boolean }) {
   const resumeAt = block.retrying?.resumeAt;
   const { selectedModel } = React.useContext(ModelPickerContext);
   const effectiveModel = defaultModel || selectedModel;
@@ -857,7 +886,7 @@ function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?
   React.useEffect(() => {
     setResuming(false);
     setNow(Date.now());
-  }, [block.retrying?.attempt, resumeAt]);
+  }, [block.retrying?.attempt, resumeAt, canResume]);
 
   React.useEffect(() => {
     if (!resumeAt || resuming) return;
@@ -922,6 +951,26 @@ function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?
     <div className="error-card">
       <div className="error-card-head">Request failed</div>
       <div className="error-card-body">{block.message}</div>
+      {canResume && <div className="error-card-actions">
+        <InlineModelPicker selected={chosenModel || effectiveModel || ""} onSelect={setChosenModel} />
+        <InlineAccountPicker model={chosenModel || effectiveModel || ""} selected={chosenAccount} onSelect={setChosenAccount} />
+        <button
+          type="button"
+          className="ap-btn allow error-resume-btn"
+          title="Continue from the last saved step without resending your message"
+          disabled={resuming}
+          onClick={() => {
+            setResuming(true);
+            post({
+              type: "resumeCheckpoint",
+              ...(chosenModel ? { model: chosenModel } : {}),
+              ...(chosenAccount !== undefined ? { account: chosenAccount } : {}),
+            });
+          }}
+        >
+          {resuming ? "Resuming…" : "Resume"}
+        </button>
+      </div>}
     </div>
   );
 }
@@ -1040,12 +1089,13 @@ function EditableOutput({ turn, turnIndex, blockIndex, kind, render }: {
   return <div className="editable-output editable-text">{render()}{action}</div>;
 }
 
-const AssistantContent = React.memo(function AssistantContent({ turn, turnIndex, running, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals }: {
-  turn: AssistantTurn; turnIndex?: number; running: boolean; phase?: string; waitingTasks?: WaitingTask[];
+const AssistantContent = React.memo(function AssistantContent({ turn, turnIndex, running, canResume, phase, waitingTasks, onImplement, onOpenSubagent, approvals, taskApprovals }: {
+  turn: AssistantTurn; turnIndex?: number; running: boolean; canResume?: boolean; phase?: string; waitingTasks?: WaitingTask[];
   onImplement?: (path: string) => void; onOpenSubagent?: (callId: string) => void;
   approvals: Record<string, ApprovalRequestInfo>; taskApprovals: Record<string, ApprovalRequestInfo[]>;
 }) {
   const { activity, conclusion } = splitWork(turn, running);
+  const resumable = canResume ? endingError(turn) : undefined;
   const waiting = running && turn.blocks.some(block => block.kind === "error" && !!block.retrying?.resumeAt);
   const forceOpen = turn.blocks.some(block =>
     block.kind === "error" && !!block.retrying?.resumeAt ||
@@ -1065,7 +1115,7 @@ const AssistantContent = React.memo(function AssistantContent({ turn, turnIndex,
       </div>;
       if (block.kind === "thinking") return <EditableOutput key={index} turn={turn} turnIndex={turnIndex} blockIndex={sourceIndex(turn, block)} kind="thinking"
         render={(action) => <ThinkingCard block={block} action={action} />} />;
-      if (block.kind === "error") return <div className="block-group" key={index}><ErrorCard block={block} /></div>;
+      if (block.kind === "error") return <div className="block-group" key={index}><ErrorCard block={block} canResume={block === resumable} /></div>;
       if (block.kind === "compaction") return <div className="block-group" key={index}><CompactionCard block={block} /></div>;
       if (block.kind === "checkpoint") return <div className="block-group" key={index}><CheckpointBox block={block} /></div>;
       if (block.kind === "max-steps") return <div className="block-group" key={index}><MaxStepsCard block={block} running={running} /></div>;
@@ -1278,9 +1328,16 @@ const ACTION_LABEL: Record<ApprovalRequestInfo["actionType"], string> = {
 /** In-chat approval prompt rendered on the tool/action card. Approve has a
  *  dropdown mirroring the Behavior settings for this action type (options
  *  update the global policy too). The agent stays blocked until resolved. */
-const CHECKPOINT_PROMPT_COPY: Record<CheckpointPrompt["kind"], { text: (tokens: string) => string; checkpoint?: string; send?: string; retry?: string }> = {
+const CHECKPOINT_PROMPT_COPY: Record<CheckpointPrompt["kind"], { text: (tokens: string, prompt: CheckpointPrompt) => string; checkpoint?: string; send?: string; retry?: string }> = {
   "cold-send": { text: (n) => `The prompt cache for this conversation has expired and no checkpoint exists. Sending now reads about ${n} tokens at full price.`, checkpoint: "Create checkpoint and continue", send: "Send without checkpoint" },
-  manual: { text: (n) => `The prompt cache has expired. Writing a checkpoint now reads about ${n} tokens at full price.`, checkpoint: "Create checkpoint" },
+  manual: {
+    text: (n, prompt) => prompt.running
+      ? `Create a checkpoint? The run stops after the current step, then the picked model writes a summary of about ${n} tokens of history.`
+      : prompt.warm
+        ? `Create a checkpoint? The picked model writes a summary of about ${n} tokens of history. The cache is still warm on the current model and account.`
+        : `The prompt cache has expired. Writing a checkpoint now reads about ${n} tokens at full price.`,
+    checkpoint: "Create checkpoint",
+  },
   "forced-switch": { text: () => "This account stopped responding and could not write a checkpoint. Pick a model and account to write it; that model reads the whole history uncached. The conversation continues on its own model.", checkpoint: "Create checkpoint and continue", retry: "Retry this account" },
   "switch-failed": { text: () => "The checkpoint could not be written.", send: "Send anyway" },
 };
@@ -1304,7 +1361,7 @@ function CheckpointDecisionCard({ convId, prompt }: { convId: string; prompt: Ch
     <div className="error-card retrying quota-wait checkpoint-decision" role="group" aria-label="Checkpoint decision">
       <div className="quota-wait-main">
         <Icon name="clock" size={12} className="error-spark" />
-        <span>{copy.text(prompt.tokens.toLocaleString("en-US"))}</span>
+        <span>{copy.text(prompt.tokens.toLocaleString("en-US"), prompt)}</span>
       </div>
       {prompt.error && <span className="error-detail">{prompt.error}</span>}
       <div className="quota-wait-main">
@@ -1751,6 +1808,49 @@ export function App() {
     if (group.style.minHeight !== target) group.style.minHeight = target;
     spacedGroupRef.current = group;
   }, []);
+
+  // Turn groups use content-visibility: auto, so a never-rendered group above
+  // the viewport counts as a 300px placeholder until its bottom edge scrolls
+  // into view; it then grows to its real height downward, shoving the content
+  // being read off-screen. Native scroll anchoring can't help: it anchors to
+  // that very group, whose top doesn't move. So compensate by hand — the
+  // observer fires after layout but before paint, so the swap never shows.
+  const groupSizerRef = React.useRef<{ host: HTMLElement; observer: ResizeObserver; heights: WeakMap<Element, number>; observed: Set<Element> } | null>(null);
+  React.useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let sizer = groupSizerRef.current;
+    if (sizer?.host !== el) {
+      sizer?.observer.disconnect();
+      const heights = new WeakMap<Element, number>();
+      const observer = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const group = entry.target;
+          const height = entry.borderBoxSize?.[0]?.blockSize ?? group.getBoundingClientRect().height;
+          const before = heights.get(group);
+          heights.set(group, height);
+          if (before === undefined || !group.isConnected || stickRef.current) continue;
+          const delta = height - before;
+          if (Math.abs(delta) < 1) continue;
+          const viewTop = el.getBoundingClientRect().top;
+          const top = group.getBoundingClientRect().top;
+          // Only groups that were (essentially) above the viewport: a group the
+          // user is looking at that grows (expanding a card) must not move.
+          if (top < viewTop && top + before <= viewTop + 160) el.scrollTop += delta;
+        }
+      });
+      sizer = groupSizerRef.current = { host: el, observer, heights, observed: new Set() };
+    }
+    for (const group of sizer.observed) {
+      if (!group.isConnected) { sizer.observer.unobserve(group); sizer.observed.delete(group); }
+    }
+    for (const group of el.querySelectorAll(".chat-turn-group")) {
+      if (sizer.observed.has(group)) continue;
+      sizer.observed.add(group);
+      sizer.observer.observe(group);
+    }
+  });
+  React.useEffect(() => () => groupSizerRef.current?.observer.disconnect(), []);
 
   React.useEffect(() => {
     window.addEventListener("resize", sizeSpacer);
@@ -2509,6 +2609,9 @@ export function App() {
       modelList={modelList}
       selectedModel={selectedModel}
       onSelectModel={(m) => selectTabModel(m)}
+      oauthAccounts={oauthAccounts}
+      oauthAccountId={oauthAccountId}
+      onSelectAccount={composerOnSelectAccount}
       onSaveModelOptions={(modelId, options) => {
         setModelList((prev) => prev.map((m) => (m.id === modelId ? { ...m, options } : m)));
         post({ type: "saveModelOptions", modelId, options });
@@ -2540,7 +2643,7 @@ export function App() {
     setPreviousPrompt(null);
     setPreviousEditing(null);
     post({ type: "editPrevious", fromConvId: activeIdRef.current, convId: p.convId, fromIndex: p.index, text: p.text,
-      attachments: p.attachments.length ? p.attachments : undefined, model: selectedModel, mode, revertFiles, restore: p.restore });
+      attachments: p.attachments.length ? p.attachments : undefined, model: selectedModel, account: oauthAccountIdRef.current, mode, revertFiles, restore: p.restore });
   };
   const onPreviousEdit = useStableCallback((convId: string, index: number) => { if (!isRunning) { setEditingIndex(null); setPreviousEditing({ convId, index }); } });
   const onPreviousResend = useStableCallback((convId: string, index: number, turn: UserTurn) => askPrevious(convId, index, turn.text, turn.attachments ?? []));
@@ -2552,6 +2655,8 @@ export function App() {
       if (turn.role === "user") { askPrevious(convId, preceding, turn.text, turn.attachments ?? []); return; }
     }
   });
+
+  const onPreviousFork = useStableCallback((convId: string, index: number) => post({ type: "forkConversation", id: convId, atIndex: index }));
 
   const retryResponse = (index: number) => {
     for (let preceding = index - 1; preceding >= 0; preceding--) {
@@ -2678,6 +2783,9 @@ export function App() {
   const onUserResend = useStableCallback((index: number, turn: UserTurn) => requestEditSubmit(index, turn.text, turn.attachments ?? []));
   const onUserRevert = useStableCallback((index: number, turn: UserTurn) => requestRevert(index, turn));
   const onRetryResponse = useStableCallback((index: number) => retryResponse(index));
+  const onForkResponse = useStableCallback((index: number) => {
+    if (activeIdRef.current) post({ type: "forkConversation", id: activeIdRef.current, atIndex: index });
+  });
   const onPreviewImage = React.useCallback((images: Attachment[], id: string) => setImagePreview({ images, activeId: id }), []);
 
   // Stable handlers for the memoized bottom composer (always the latest closure).
@@ -2725,7 +2833,7 @@ export function App() {
   const composerOnCreateCheckpoint = useStableCallback(() => post({ type: "createCheckpoint", convId: activeId }));
 
   return (
-    <ModelPickerContext.Provider value={{ models, modelList, selectedModel, oauthAccounts, oauthAccountId }}>
+    <ModelPickerContext.Provider value={{ models, modelList, selectedModel, oauthAccounts, oauthAccountId, onSaveModelOptions: composerOnSaveModelOptions, onResetModelOptions: composerOnResetModelOptions }}>
     <div className={"app" + (uiPrefs.chatTextSize !== "default" ? ` text-${uiPrefs.chatTextSize}` : "")}>
       <div className="chat-header">
         <div
@@ -2934,10 +3042,12 @@ export function App() {
           {previous && <PreviousTranscript previous={previous} actions={{
             isRunning, editing: previousEditing ?? undefined, onPreviewImage, onReply: replyToSelection,
             onEdit: onPreviousEdit, onResend: onPreviousResend, onRevert: onPreviousRevert, onRetry: onPreviousRetry,
+            onFork: onPreviousFork,
             renderEditor: (convId, index, turn) => renderEditComposer(`prev-edit-${convId}-${index}`, turn,
               (text, attachments) => askPrevious(convId, index, text, attachments), () => setPreviousEditing(null)),
           }} />}
           {/* Keep each user message and its assistant response in one scroll group. */}
+          <CheckpointOwnerContext.Provider value={activeId ?? undefined}>
           {groupTurns(turns).map((group, gi, all) => (
             // Pin-to-top space only on the last group when it isn't the first one.
             <div className="chat-turn-group" key={gi} ref={gi === all.length - 1 && all.length > 1 ? lastGroupRef : undefined}>
@@ -2954,15 +3064,18 @@ export function App() {
                 ) : (
                   <AssistantMessage key={index} turn={turn} index={index} isRunning={isRunning}
                     running={isRunning && (turn === turns[turns.length - 1] || hasLiveWork(turn.blocks))}
+                    canResume={!isRunning && turn === turns[turns.length - 1]}
                     phase={isRunning && turn === turns[turns.length - 1] && !status.error ? status.text : undefined}
                     waitingTasks={isRunning && turn === turns[turns.length - 1] && !status.error ? status.tasks : undefined}
                     onImplement={onImplement} onOpenSubagent={onOpenSubagent} approvals={approvalsByCall} taskApprovals={approvalsByTask}
-                    onRetry={group[0].turn.role === "user" ? onRetryResponse : undefined} onReply={replyToSelection} />
+                    onRetry={group[0].turn.role === "user" ? onRetryResponse : undefined}
+                    onFork={index === group[group.length - 1].index ? onForkResponse : undefined} onReply={replyToSelection} />
                 )
               )}
 
             </div>
           ))}
+          </CheckpointOwnerContext.Provider>
           {activeId && subagentCheckpoints[activeId] && <SubagentCheckpointBox convId={activeId} prompts={subagentCheckpoints[activeId]} />}
           {activeId && checkpointPrompts[activeId] && <CheckpointDecisionCard convId={activeId} prompt={checkpointPrompts[activeId]} />}
           </>

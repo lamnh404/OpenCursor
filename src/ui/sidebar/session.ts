@@ -43,6 +43,8 @@ export interface RunSession {
   abort: AbortController;
   /** Shared with the run and its subagents; setting `requested` stops them at the next boundary with a checkpoint. */
   stopSignal: StopSignal;
+  /** Writer the user picked for a manual checkpoint; the host writes it once the run ends. */
+  manualCheckpoint?: { model?: string; account?: string };
   subagentAborts: Map<string, () => void>;
   pendingQuestions: Map<string, (answers: Record<string, string[]>) => void>;
   /** In-chat approval requests keyed by requestId. */

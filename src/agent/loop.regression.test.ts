@@ -1053,7 +1053,9 @@ describe("runAgent context consumption", () => {
 		expect(report).toMatch(/Stack:\n\s+at /);
 	});
 
-	it("does not fall back when the failing model is already Claude Sonnet 5.5", () => {
+	it("prefers Claude Sonnet 5.6 for compaction fallback, falls back to 5.5, and skips when already failing on it", () => {
+		expect(findCompactionFallbackModel(["a", "__oauth__:claude-code::claude-sonnet-5-5", "__oauth__:claude-code::claude-sonnet-5-6"], "a")).toBe("__oauth__:claude-code::claude-sonnet-5-6");
+		expect(findCompactionFallbackModel(["a", "__oauth__:claude-code::claude-sonnet-5-6", "__oauth__:claude-code::claude-sonnet-5-5"], "__oauth__:claude-code::claude-sonnet-5-6")).toBeUndefined();
 		expect(findCompactionFallbackModel(["a", "__oauth__:claude-code::claude-sonnet-5.5"], "__oauth__:claude-code::claude-sonnet-5.5")).toBeUndefined();
 		expect(findCompactionFallbackModel(["a", "claude-sonnet-5-5-20260101"], "a")).toBe("claude-sonnet-5-5-20260101");
 		expect(findCompactionFallbackModel(["a", "claude-sonnet-5"], "a")).toBeUndefined();
@@ -2207,6 +2209,29 @@ describe("batch ordering and abort registration", () => {
       expect(checkpoints(events).map(event => event.status)).toEqual(["running", "done"]);
     });
 
+    it("checks the quota from the parent only and signals a running subagent", async () => {
+      const guard = new QuotaGuard({ percent: 2, intervalMs: 20, fetchLimits: async () => [{ label: "Session (5h)", remaining: low ? 1 : 50, limit: 100, resetsAt: Date.now() + 60_000 }] });
+      let low = false;
+      let pokesFromChild = 0;
+      const contextState: State = {};
+      await run([
+        toolTurn(call("Task", { prompt: "Inspect worker.ts", description: "Inspect" }, "child")),
+        async () => {
+          low = true;
+          await vi.waitFor(() => expect(guard.tripped).toBeDefined());
+          const poke = guard.poke.bind(guard);
+          vi.spyOn(guard, "poke").mockImplementation(now => { if (contextState.agents?.[0]?.status === "running") pokesFromChild++; poke(now); });
+          guard.unwatch();
+          return toolTurn(call("Read", { path: "worker.ts" }, "child-read"));
+        },
+        answer("## Goal\nInspect worker.ts"),
+        answer("## Goal\nParent work"),
+      ], { quotaGuard: guard, checkpointDir: await tempDir(), contextState, waitForQuotaReset: vi.fn(async () => "timer" as const) });
+      expect(pokesFromChild).toBe(0);
+      expect(contextState.agents?.[0]).toMatchObject({ status: "interrupted", checkpoint: expect.any(String) });
+      expect(contextState.handoff?.reason).toBe("quota-guard");
+    });
+
     it("keeps a subagent on the account that served it", async () => {
       const contextState: State = {};
       await run([
@@ -2248,6 +2273,20 @@ describe("batch ordering and abort registration", () => {
       expect(history.at(-1)).toMatchObject({ kind: "assistant", text: expect.stringContaining("manual checkpoint") });
       expect(events).toContainEqual({ type: "run-status", status: "finished" });
       expect(fixture.requests).toHaveLength(2);
+    });
+
+    it("stops without writing when the host writes the manual checkpoint itself", async () => {
+      const stopSignal: StopSignal = {};
+      const contextState: State = {};
+      const { events, history } = await run([
+        () => { stopSignal.requested = "manual"; stopSignal.hostWrites = true; return toolTurn(call("Read", { path: "a.ts" }, "read-1")); },
+      ], { stopSignal, checkpointDir: await tempDir(), contextState });
+      expect(contextState.savedCheckpoint).toBeUndefined();
+      expect(events.some(event => event.type === "checkpoint")).toBe(false);
+      expect(stopSignal).toEqual({ requested: undefined, hostWrites: undefined });
+      expect(history.at(-1)).toMatchObject({ kind: "assistant", text: expect.stringContaining("Stopped for a manual checkpoint") });
+      expect(events).toContainEqual({ type: "run-status", status: "finished" });
+      expect(fixture.requests).toHaveLength(1);
     });
 
     it("lets a running subagent checkpoint before the parent on a manual stop", async () => {
@@ -2605,8 +2644,8 @@ describe("batch ordering and abort registration", () => {
     const backend = BUILTIN_TEAM_SUBAGENTS.find((s: { id: string }) => s.id === "team-backend-developer")!;
     const architect = BUILTIN_TEAM_SUBAGENTS.find((s: { id: string }) => s.id === "team-architect")!;
     expect(explorer.model).toBe("__oauth__:antigravity::gemini-3.8-flash-high");
-    expect(backend.model).toBe("__oauth__:claude-code::claude-sonnet-5-5");
-    expect(architect.model).toBe("__oauth__:claude-code::claude-opus-5-5");
+    expect(backend.model).toBe("__oauth__:claude-code::claude-sonnet-5-6");
+    expect(architect.model).toBe("__oauth__:claude-code::claude-opus-5-6");
     for (const sub of BUILTIN_TEAM_SUBAGENTS) {
       if (sub.model?.startsWith("__oauth__:antigravity::")) {
         expect(sub.model).toMatch(/^__oauth__:antigravity::gemini-/);

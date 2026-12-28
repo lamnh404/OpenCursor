@@ -189,7 +189,7 @@ export type OutMessage =
   | { type: "updateChatWorkspace"; state: Partial<ChatWorkspaceState> }
   | { type: "queueAction"; convId: string; id: string; action: "remove" | "run" | "resume429" | "steer" | "up" | "down" | "edit"; model?: string; account?: string }
   | { type: "steerMessage"; convId: string; text: string }
-  | { type: "forkConversation"; id: string }
+  | { type: "forkConversation"; id: string; atIndex?: number }
   | { type: "copyConversationId"; id: string }
   | { type: "archiveConversation"; id: string; archived: boolean }
   | { type: "pinConversation"; id: string; pinned: boolean }
@@ -204,7 +204,7 @@ export type OutMessage =
   | { type: "resolveCompaction"; convId?: string; callId?: string; action: "retry" | "trim"; model?: string; thinkingLevel?: string }
   | { type: "revertToMessage"; index: number; revertFiles?: boolean }
   | { type: "estimateResend"; requestId: string; convId: string; index: number; text: string }
-  | { type: "editPrevious"; fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; mode?: Mode; revertFiles?: boolean; restore?: boolean }
+  | { type: "editPrevious"; fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; account?: string; mode?: Mode; revertFiles?: boolean; restore?: boolean }
   | { type: "browseAttachments" }
   | { type: "openSettings"; section?: string }
   | { type: "setApprovalPreset"; preset: "ask" | "review" | "allow" }
@@ -236,6 +236,7 @@ export type OutMessage =
   | { type: "openFile"; path: string; startLine?: number; endLine?: number }
   | { type: "openCheckpoint"; path: string }
   | { type: "createCheckpoint"; convId?: string }
+  | { type: "setCheckpointDisabled"; convId: string; path: string; disabled: boolean }
   | { type: "checkpointDecision"; convId: string; choice: "checkpoint" | "send" | "retry" | "cancel"; model?: string; account?: string }
   | { type: "subagentCheckpointDecision"; convId: string; id: string; choice: "checkpoint" | "skip" | "cancel"; model?: string; account?: string }
   | { type: "openMention"; kind: MentionKind; path: string }

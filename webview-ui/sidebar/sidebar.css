@@ -397,6 +397,14 @@ body.tab-dragging * {
 .checkpoint-box.failed .checkpoint-box-label {
 	color: var(--error);
 }
+.checkpoint-box.disabled {
+	border-top-color: var(--fg-dim);
+	border-bottom-color: var(--border, var(--warn-line));
+	background: none;
+}
+.checkpoint-box.disabled .checkpoint-box-label {
+	color: var(--fg-dim);
+}
 /* The earlier conversation is context only: dimmed and never pinned while scrolling. */
 .previous-transcript {
 	opacity: 0.6;
@@ -507,6 +515,9 @@ body.tab-dragging * {
 	overflow: hidden;
 	position: relative;
 }
+.msg.user .bubble.expanded {
+	max-height: none;
+}
 /* Long messages: fade out the clipped bottom instead of a hard cut. */
 .msg.user .bubble.clamped::after {
 	content: "";
@@ -517,9 +528,6 @@ body.tab-dragging * {
 	height: 30px;
 	background: linear-gradient(to bottom, transparent, var(--user-bubble));
 	pointer-events: none;
-}
-.msg.user .bubble.expanded {
-	max-height: none;
 }
 .msg.user .bubble-expand {
 	display: inline-flex;
@@ -2489,6 +2497,15 @@ button.working-head:focus-visible { outline: 1px solid var(--control-focus-borde
 	white-space: pre-wrap;
 	word-break: break-word;
 	opacity: 0.9;
+}
+.error-card-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: var(--sp-3);
+	margin-top: var(--sp-3);
+	color: var(--fg);
 }
 .error-card.retrying {
 	display: flex;
